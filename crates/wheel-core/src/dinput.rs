@@ -196,7 +196,7 @@ mod win {
         DIEDFL_FORCEFEEDBACK, DIEFFECT, DIEFF_CARTESIAN, DIEFF_OBJECTOFFSETS, DIENUM_CONTINUE, DIEP_TYPESPECIFICPARAMS,
         DIERR_INPUTLOST, DIERR_NOTACQUIRED, DIERR_UNPLUGGED, DIJOYSTATE2, DIOBJECTDATAFORMAT, DIPERIODIC,
         DIPH_BYOFFSET, DIPH_DEVICE, DIPROPAUTOCENTER_OFF, DIPROPDWORD, DIPROPHEADER, DIPROPRANGE, DISCL_BACKGROUND,
-        DISCL_EXCLUSIVE, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, GUID_ConstantForce, GUID_Damper, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
+        DISCL_EXCLUSIVE, DISCL_FOREGROUND, DISCL_NONEXCLUSIVE, GUID_ConstantForce, GUID_Damper, GUID_Friction, GUID_POV, GUID_RxAxis, GUID_RyAxis, GUID_RzAxis, GUID_Sine,
         GUID_Slider, GUID_Spring, GUID_XAxis, GUID_YAxis, GUID_ZAxis,
     };
     pub use windows::Win32::Foundation::HWND;
@@ -423,11 +423,14 @@ mod win {
     struct Fx {
         spring: Option<IDirectInputEffect>,
         damper: Option<IDirectInputEffect>,
+        friction: Option<IDirectInputEffect>,
+        friction_tried: bool,
         shake: Option<IDirectInputEffect>,
         /// Per effect: the value last accepted and when it was last sent (each one paced on its own, so a refused
         /// effect does not make the others resend).
         spring_sent: Paced<(i32, u32)>,
         damper_sent: Paced<i32>,
+        friction_sent: Paced<i32>,
         shake_sent: Paced<(u32, u32)>,
         /// The last sine period sent: kept while the magnitude is 0.
         shake_period: u32,
@@ -450,7 +453,33 @@ mod win {
 
     impl Fx {
         fn all(&self) -> impl Iterator<Item = &IDirectInputEffect> {
-            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter()).chain(self.constant.iter()).chain(self.road.iter())
+            self.spring.iter().chain(self.damper.iter()).chain(self.shake.iter())
+                .chain(self.constant.iter()).chain(self.road.iter()).chain(self.friction.iter())
+        }
+
+        /// Keep the existing constant-force channel ahead of this optional effect
+        /// on devices with limited slots. If refused, use additional damping.
+        fn prepare_friction(&mut self, device: &IDirectInputDevice8W) -> windows::core::Result<()> {
+            if self.friction_tried {
+                return Ok(());
+            }
+            self.constant(device);
+            let mut c = condition(0, 0);
+            let created = create_effect(device, &GUID_Friction, self.axis_ofs, (&mut c as *mut DICONDITION).cast(), size_of::<DICONDITION>() as u32)
+                // SAFETY: the caller holds an acquired device.
+                .and_then(|effect| unsafe { effect.Start(1, 0) }.map(|()| effect));
+            match created {
+                Ok(effect) => {
+                    self.friction_tried = true;
+                    self.friction = Some(effect);
+                }
+                Err(error) if is_lost(error.code()) => return Err(error),
+                Err(error) => {
+                    self.friction_tried = true;
+                    log::line(format!("ffb: steering friction unavailable ({error}); using damping"));
+                }
+            }
+            Ok(())
         }
 
         /// Whether the road texture has its own effect, creating it (at zero) and starting it the first time it is
@@ -524,6 +553,7 @@ mod win {
             self.road_sent.reset();
             self.spring_sent.reset();
             self.damper_sent.reset();
+            self.friction_sent.reset();
             self.shake_sent.reset();
             self.constant_sent.reset();
         }
@@ -556,9 +586,12 @@ mod win {
         Fx {
             spring,
             damper,
+            friction: None,
+            friction_tried: false,
             shake,
             spring_sent: Paced::default(),
             damper_sent: Paced::default(),
+            friction_sent: Paced::default(),
             shake_sent: Paced::default(),
             shake_period: DEFAULT_SHAKE_PERIOD_US,
             constant: None,
@@ -1036,9 +1069,30 @@ mod win {
                 fx.spring_sent.record(spring, r.is_ok(), now);
                 errors.extend(r.err());
             }
-            if let Some(x) = fx.damper.as_ref().filter(|_| fx.damper_sent.due(e.damper_coeff, now)) {
-                let r = set_params(x, &mut condition(e.damper_coeff, NOMINAL_MAX));
-                fx.damper_sent.record(e.damper_coeff, r.is_ok(), now);
+            if e.steering_friction > 0 {
+                errors.extend(fx.prepare_friction(&o.device).err());
+            }
+            if let Some(x) = fx.friction.as_ref().filter(|_| fx.friction_sent.due(e.steering_friction, now)) {
+                let force = e.steering_friction.clamp(0, NOMINAL_MAX as i32);
+                let r = set_params(x, &mut condition(force, force as u32));
+                fx.friction_sent.record(force, r.is_ok(), now);
+                match r {
+                    Err(error) if is_lost(error.code()) => errors.push(error),
+                    Err(error) => {
+                        fx.friction = None;
+                        log::line(format!("ffb: steering friction update refused ({error}); using damping"));
+                    }
+                    Ok(()) => {}
+                }
+            }
+            let damper = if fx.friction.is_some() {
+                e.damper_coeff
+            } else {
+                e.damper_coeff.saturating_add(e.steering_friction).min(NOMINAL_MAX as i32)
+            };
+            if let Some(x) = fx.damper.as_ref().filter(|_| fx.damper_sent.due(damper, now)) {
+                let r = set_params(x, &mut condition(damper, NOMINAL_MAX));
+                fx.damper_sent.record(damper, r.is_ok(), now);
                 errors.extend(r.err());
             }
             // Silence keeps the last period: no update for the period alone, never a 0 (1 µs) period.

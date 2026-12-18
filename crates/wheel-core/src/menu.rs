@@ -159,7 +159,7 @@ pub const RESTART_HINT: (&str, &str) = ("redémarrage du jeu nécessaire", "rest
 /// The items, in order.
 use crate::camera;
 
-pub const ITEMS: [Item; 71] = [
+pub const ITEMS: [Item; 72] = [
     Item {
         key: "ffb",
         group: Group::Ffb,
@@ -180,6 +180,13 @@ pub const ITEMS: [Item; 71] = [
         kind: PCT,
         label: ("Amortissement", "Damper"),
         hint: ("Freine les mouvements rapides du volant", "Resists fast wheel movements"),
+    },
+    Item {
+        key: "steering_weight",
+        group: Group::Ffb,
+        kind: PCT,
+        label: ("Poids de la direction", "Steering weight"),
+        hint: ("Résistance accrue à l'arrêt et moteur coupé", "Steering resistance increases when stopped or with the engine off"),
     },
     Item {
         key: "rumble",
@@ -715,6 +722,7 @@ pub fn value(s: &Settings, key: &str) -> Option<Value> {
         "rack_ffb" => Bool(s.rack_ffb),
         "rack_reverse" => Bool(s.rack_reverse),
         "damper" => Num(s.damper as f32),
+        "steering_weight" => Num(s.steering_weight as f32),
         "rumble" => Num(s.rumble as f32),
         "ffb_fade_in" => Bool(s.ffb_fade_in),
         "ffb_guard" => Bool(s.ffb_guard),
@@ -1800,6 +1808,7 @@ mod tests {
                 "ffb",
                 "spring",
                 "damper",
+                "steering_weight",
                 "rumble",
                 "weight_by_mass",
                 "feel_preset",

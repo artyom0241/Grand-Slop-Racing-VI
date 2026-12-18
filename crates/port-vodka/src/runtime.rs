@@ -422,6 +422,7 @@ pub fn run(dir: &Path) {
     // Eases the aligning torque, the spring hand-over and the flat pull in and out (reversing, stale, dropped).
     let mut tyre_ramp = wheel_core::tyre::TyreRamp::default();
     let mut rack_slew = ffb::RackSlew::default();
+    let mut steering_weight = ffb::SteeringWeight::default();
     // The road feel (`road_feel` > 0): the suspension's filters and each wheel's surface, fed every tick.
     let mut road_feel = wheel_core::road::RoadFeel::default();
     let mut next_tick = Instant::now();
@@ -1471,6 +1472,15 @@ pub fn run(dir: &Path) {
             }
             let servo = matches!(mode, drive::FollowMode::Servo { .. } | drive::FollowMode::Hold);
             effects = feel_out.apply(effects, jolt_now.is_some() && s.impacts, &s);
+            if s.ffb && in_car && focused && source_read && user_input.is_some()
+                && !autodrive && !servo && !menu.is_open() && !native_menu_open
+                && game::game_in_play() && !game::time_stopped() && !ffb::front_airborne(state.as_ref())
+            {
+                let speed = motion.map(|m| m.0).or_else(|| state.map(|tyres| tyres.speed_kmh()));
+                effects.steering_friction = steering_weight.tick(speed, game::engine_running(), s.steering_weight, real_dt_s);
+            } else {
+                steering_weight.reset();
+            }
             if paused || native_menu_open {
                 effects = wheel_core::types::Effects::default();
                 rack_kick = 0;

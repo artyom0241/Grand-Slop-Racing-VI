@@ -26,7 +26,7 @@ pub use gearbox::install;
 pub use gearbox::{
     drain_log, finder_diagnostic, forward_gears, gearbox_identity, gearbox_waiting, player_car, set_clutch_slip, set_driver,
 };
-pub use player::{game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
+pub use player::{engine_running, game_in_play, player_vehicle, vehicle_motion, PlayerVehicle, VehicleKind};
 pub use impacts::{latest_jolt, retracted_jolt, set_impacts, set_impacts_riding};
 pub use slowmo::{slow_motion_within, time_factor, time_stopped};
 pub use autodrive::{autodrive_on, autodrive_steer};

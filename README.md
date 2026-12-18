@@ -11,7 +11,7 @@ Windows driving mod with force feedback, independent USB wheel and pedal inputs,
 3. On the **Mods** page, click the gear next to the mod. Select **Assign** beside a control, then move the wheel, a pedal, the shifter, or the handbrake. The launcher detects the device and input.
 4. In game, press **F10** and open **Wheel**. Use **Cameras** for the hood and dashboard views or **HUD & LEDs** for the input display, its size, and its position.
 
-To build the integration, run `git apply path/to/vodka-0.7.7.patch` in a clean VODKA 0.7.7 checkout. Then build the portable package with `.\scripts\build-release.ps1 -AllowDirty -SkipInstaller`.
+To build the integration, place the VODKA 0.7.7 checkout alongside the `Grand-Slop-Racing-VI` checkout. In the VODKA checkout, run `git apply ../Grand-Slop-Racing-VI/integration/vodka-0.7.7.patch`, then build the portable package with `.\scripts\build-release.ps1 -AllowDirty -SkipInstaller`.
 
 ## Recommended force feedback
 
@@ -22,6 +22,7 @@ These are the settings used with the MOZA R12 Base. When applying the [INI profi
 | Force feedback | On |
 | Feel preset | Sport |
 | Overall gain | 55% |
+| Steering weight | 65% |
 | Rack torque | On |
 | Reverse rack torque | On (MOZA R12 Base) |
 | Fade-in, standard guard, automatic steering follow | Off |
@@ -33,6 +34,8 @@ These are the settings used with the MOZA R12 Base. When applying the [INI profi
 | Damage feel | 75% |
 | Air feel | 70% |
 | Impact strength | 0.8 |
+
+**Steering weight** adds turning resistance. It is strongest while parked, higher with the engine off, and eases as the vehicle rolls. Set it to **0%** to turn off the additional resistance.
 
 ## Tested hardware
 

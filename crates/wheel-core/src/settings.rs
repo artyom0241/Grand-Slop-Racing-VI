@@ -138,6 +138,7 @@ pub struct Settings {
     /// Reverse the sustained rack torque without changing road kicks or collision direction.
     pub rack_reverse: bool,
     pub ffb_gain: u32,
+    pub steering_weight: u32,
     pub spring: u32,
     pub spring_speed: u32,
     pub damper: u32,
@@ -300,6 +301,7 @@ fn builtin() -> Settings {
         rack_ffb: false,
         rack_reverse: false,
         ffb_gain: 100,
+        steering_weight: 65,
         spring: 30,
         spring_speed: 40,
         damper: 15,
@@ -581,6 +583,7 @@ fn apply(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "rack_ffb" => s.rack_ffb = parse_bool(v)?,
         "rack_reverse" => s.rack_reverse = parse_bool(v)?,
         "ffb_gain" => s.ffb_gain = parse_pct(v)?,
+        "steering_weight" => s.steering_weight = parse_pct(v)?,
         "spring" => s.spring = parse_pct(v)?,
         "spring_speed" => s.spring_speed = parse_pct(v)?,
         "damper" => s.damper = parse_pct(v)?,
@@ -818,6 +821,8 @@ rack_ffb = 0
 rack_reverse = 0
 # Output gain across all effects, 0..100.
 ffb_gain = 100
+# Resistance to turning the wheel. Stronger when parked and with the engine off. 0 disables it.
+steering_weight = 65
 # 0..100
 spring = 30
 spring_speed = 40

@@ -698,6 +698,7 @@ pub(crate) fn start(base: usize) {
                         // The link goes first: the hook loads the vehicle, then the link, so it never pairs the
                         // new vehicle with the old one's gearbox.
                         PLAYER_GEARBOX.store(0, SeqCst);
+                        PLAYER_ENGINE.store(0, Release);
                         // Direct steering stops at once on any seat change (republished below for a new O).
                         crate::steering::seat_changed();
                         // The cabin wheel too.
@@ -724,6 +725,19 @@ pub(crate) fn start(base: usize) {
                 |gb| mem.u64(gb + GB_HANDLING),
             );
             LINK_ELECTRIC.store(electric, SeqCst);
+            // The sim-side running bit also describes a manually stopped
+            // engine, independently of RPM or whether the gearbox is ticking.
+            let run = if !electric && ptr_ok(link.engine) {
+                match mem.u8(link.engine + SIM_ENGINE_RUNNING) {
+                    Some(0) => 1,
+                    Some(1) => 2,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            PLAYER_ENGINE.store((u64::from(handle) << 32) | run, Release);
+            PLAYER_ENGINE_AT.store(ms(), Release);
             // Its handling pointer before the gearbox: a hook that loads the new gearbox sees the new handling.
             PLAYER_HANDLING.store(link.handling, SeqCst);
             PLAYER_GEARBOX.store(gearbox, SeqCst);
@@ -1111,6 +1125,8 @@ pub(crate) struct LinkTrack {
     pub(crate) handling: u64,
     /// The drivetrain sim S walked by the last poll (0: the walk failed), for the per-vehicle reads.
     pub(crate) sim: u64,
+    /// Engine object from the last successful drivetrain walk.
+    engine: u64,
     /// The published gearbox's component 0x32 (O, as walked or kept; 0 with none), for direct steering.
     pub(crate) comp: u64,
 }
@@ -1130,6 +1146,7 @@ impl LinkTrack {
             *self = LinkTrack { vehicle, handle, ..LinkTrack::default() };
         }
         self.sim = 0;
+        self.engine = 0;
         self.comp = 0;
         if vehicle == 0 {
             return (0, false, None);
@@ -1137,6 +1154,7 @@ impl LinkTrack {
         match look() {
             Ok(d) => {
                 self.sim = d.sim;
+                self.engine = d.engine;
                 self.comp = d.comp;
                 let switched = self.kept.filter(|k| k.0 != d.gearbox).map(|k| k.0);
                 let line = if let Some(was) = switched {
@@ -1237,6 +1255,27 @@ impl LinkTrack {
 /// gearless. Written by the poller: cleared before each change of the published vehicle, so a reader that loads
 /// the vehicle first and this after never pairs a vehicle with another one's gearbox.
 static PLAYER_GEARBOX: AtomicU64 = AtomicU64::new(0);
+static PLAYER_ENGINE: AtomicU64 = AtomicU64::new(0);
+static PLAYER_ENGINE_AT: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+const SIM_ENGINE_RUNNING: u64 = 0xec;
+
+/// Confirmed combustion engine state for the current driver seat.
+pub fn engine_running() -> Option<bool> {
+    if ms().saturating_sub(PLAYER_ENGINE_AT.load(Acquire)) > 500 {
+        return None;
+    }
+    let word = PLAYER_ENGINE.load(Acquire);
+    let (vehicle, handle) = wheel_vehicle_and_handle();
+    if vehicle == 0 || (word >> 32) as u32 != handle {
+        return None;
+    }
+    match word as u32 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
 static LINK_ELECTRIC: AtomicBool = AtomicBool::new(false);
 /// The linked gearbox's handling pointer (stored before the gearbox).
 static PLAYER_HANDLING: AtomicU64 = AtomicU64::new(0);

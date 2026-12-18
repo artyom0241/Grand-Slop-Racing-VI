@@ -123,6 +123,7 @@ pub fn compute(car: Option<&CarState>, rumble: (u16, u16), s: &Settings) -> Effe
         spring_coeff,
         spring_sat: 10_000,
         damper_coeff,
+        steering_friction: 0,
         shake_magnitude: shake_magnitude.min(10_000),
         shake_period_us,
         road_magnitude,
@@ -177,9 +178,7 @@ pub fn compute_rack(car: &CarState, wheel_deg: f32, lock_deg: f32, motion: Optio
     let steady = car.tyres.map_or_else(crate::tyre::Steady::default, |tyres| {
         tyres.steady.unwrap_or_else(|| crate::tyre::effects(&tyres.state, tyres.game_ms, s).steady())
     });
-    let front_airborne = car.tyres.is_some_and(|tyres| {
-        tyres.state.wheels[..2].iter().all(|w| w.is_some_and(|w| !w.on || w.gone))
-    });
+    let front_airborne = front_airborne(car.tyres.as_ref().map(|tyres| &tyres.state));
     let road = car.road.filter(|_| s.road_feel > 0.0);
     let slide = car.tyres.filter(|t| t.state.oversteer())
         .and_then(|t| t.state.alpha_r_deg)
@@ -239,6 +238,7 @@ pub fn compute_rack(car: &CarState, wheel_deg: f32, lock_deg: f32, motion: Optio
             damper_coeff: damper((speed / 80.0).min(1.0), 1.0, s)
                 .saturating_add((rolling * (400.0 + 2400.0 * at_speed)).round() as i32)
                 .min(10_000),
+            steering_friction: 0,
             constant,
             shake_magnitude: if road_channel { 0 } else { road_mag },
             shake_period_us: if road_channel { 0 } else { road_period },
@@ -246,6 +246,39 @@ pub fn compute_rack(car: &CarState, wheel_deg: f32, lock_deg: f32, motion: Optio
             road_period_us: if road_channel { road_period } else { 0 },
         },
         kick,
+    }
+}
+
+pub fn front_airborne(tyres: Option<&crate::tyre::TyreState>) -> bool {
+    tyres.is_some_and(|tyres| tyres.wheels[..2].iter().all(|wheel| wheel.is_some_and(|w| !w.on || w.gone)))
+}
+
+/// Passive steering resistance in DirectInput units, independent of rack torque and wheel angle.
+#[derive(Default)]
+pub struct SteeringWeight {
+    effort: f32,
+}
+
+impl SteeringWeight {
+    pub fn tick(&mut self, speed_kmh: Option<f32>, engine_running: Option<bool>, weight: u32, dt_s: f32) -> i32 {
+        if weight == 0 {
+            self.reset();
+            return 0;
+        }
+        let rolling = speed_kmh.filter(|v| v.is_finite()).map_or(1.0, |v| (v.abs() / 16.0).min(1.0));
+        let parked = 1.0 - rolling * rolling * (3.0 - 2.0 * rolling);
+        // Rolling scrub, extra resistance turning the contact patches in
+        // place, and a reduced-assist penalty when the engine is confirmed off.
+        let engine_off = f32::from(u8::from(engine_running == Some(false)));
+        let goal = (1500.0 + 2200.0 * parked + engine_off * (600.0 + 2000.0 * parked))
+            * (weight.min(100) as f32 / 100.0);
+        // Avoid a step at stall, crank or after receiving a fresh speed sample.
+        self.effort += (goal - self.effort) * (dt_s.clamp(0.0, 0.05) / 0.18).min(1.0);
+        (self.effort / 50.0).round() as i32 * 50
+    }
+
+    pub fn reset(&mut self) {
+        self.effort = 0.0;
     }
 }
 
@@ -296,6 +329,7 @@ pub fn gain(mut e: Effects, percent: u32) -> Effects {
     e.spring_coeff = signed(e.spring_coeff);
     e.spring_sat = unsigned(e.spring_sat);
     e.damper_coeff = signed(e.damper_coeff);
+    e.steering_friction = signed(e.steering_friction);
     e.shake_magnitude = unsigned(e.shake_magnitude);
     e.road_magnitude = unsigned(e.road_magnitude);
     e.constant = signed(e.constant);
@@ -309,6 +343,7 @@ fn output_gain_scales_all_force_channels_and_preserves_periods() {
         spring_coeff: 3000,
         spring_sat: 6000,
         damper_coeff: 1800,
+        steering_friction: 2400,
         shake_magnitude: 900,
         shake_period_us: 12000,
         road_magnitude: 600,
@@ -322,9 +357,33 @@ fn output_gain_scales_all_force_channels_and_preserves_periods() {
     );
     assert_eq!((reduced.shake_magnitude, reduced.road_magnitude), (225, 150));
     assert_eq!((reduced.shake_period_us, reduced.road_period_us), (12000, 16000));
+    assert_eq!(reduced.steering_friction, 600);
     let muted = gain(e, 0);
     assert_eq!((muted.spring_coeff, muted.damper_coeff, muted.constant), (0, 0, 0));
     assert_eq!((muted.spring_sat, muted.shake_magnitude, muted.road_magnitude), (0, 0, 0));
+    assert_eq!(muted.steering_friction, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn steering_resistance_is_heavier_parked_and_heaviest_without_assist() {
+    let settled = |speed, engine, weight| {
+        let mut model = SteeringWeight::default();
+        (0..100).map(|_| model.tick(speed, engine, weight, 0.016)).last().unwrap()
+    };
+    let moving = settled(Some(35.0), Some(true), 65);
+    let parking = settled(Some(0.0), Some(true), 65);
+    let stopped_engine = settled(Some(0.0), Some(false), 65);
+    assert!(0 < moving && moving < parking && parking < stopped_engine);
+    assert_eq!(settled(Some(-35.0), Some(true), 65), moving);
+    assert_eq!(settled(Some(0.0), None, 65), parking);
+    assert_eq!(settled(None, Some(true), 65), moving);
+    assert!(settled(Some(0.0), Some(false), 100) > stopped_engine);
+
+    let mut model = SteeringWeight::default();
+    let first = model.tick(Some(0.0), Some(false), 100, 0.016);
+    assert!(first > 0 && first < stopped_engine / 2);
+    assert_eq!(model.tick(Some(0.0), Some(false), 0, 0.016), 0);
 }
 
 /// `min_force`: applied before the safety pass, so that the fade-in also covers the lifted force.

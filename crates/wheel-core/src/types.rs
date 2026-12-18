@@ -106,6 +106,8 @@ pub struct Effects {
     pub spring_coeff: i32,
     pub spring_sat: u32,
     pub damper_coeff: i32,
+    /// Passive steering resistance, 0..=10_000, on the device's friction channel.
+    pub steering_friction: i32,
     pub shake_magnitude: u32,
     pub shake_period_us: u32,
     /// The road texture (grain and thud) on its own periodic effect; 0 without one ([`CarState::road_channel`]).

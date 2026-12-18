@@ -218,7 +218,7 @@ mod tests {
         SafetyIn { now_ms, helm: true, ..SafetyIn::default() }
     }
     fn full() -> Effects {
-        Effects { spring_coeff: 4000, spring_sat: 10_000, damper_coeff: 1500, shake_magnitude: 2000, shake_period_us: 25_000, road_magnitude: 400, road_period_us: 66_667, constant: 6000 }
+        Effects { spring_coeff: 4000, spring_sat: 10_000, damper_coeff: 1500, shake_magnitude: 2000, shake_period_us: 25_000, road_magnitude: 400, road_period_us: 66_667, constant: 6000, ..Effects::default() }
     }
 
     #[test]

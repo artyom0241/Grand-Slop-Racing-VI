@@ -36,6 +36,7 @@ These are built-in defaults. The recommended force-feedback profile is listed in
 | `paddle_down` | 0 | Downshift paddle button (0 = none) |
 | `paddles_device` | empty | Device for `paddle_up` and `paddle_down`. Empty uses the wheel. Both directions must share the same device. Assign them under **Assign controls** |
 | `ffb_gain` | 100 | Overall output strength from 0 to 100%. Scales every effect |
+| `steering_weight` | 65 | Turning resistance from 0 to 100%, stronger while parked and with the engine off. 0 disables it |
 | `rack_ffb` | 0 | Enables estimated front tyre torque together with collision kicks and suspension vibration. |
 | `rack_reverse` | 0 | Reverses the sustained rack torque for a wheel that pulls into the turn. |
 | `mode_combo` | empty | Buttons pressed together to cycle the gear mode (empty = off) |
@@ -146,6 +147,7 @@ These are built-in defaults. The recommended force-feedback profile is listed in
 | `paddle_down` | 0 | Bouton de la palette « descendre » (0 = aucun) |
 | `paddles_device` | vide | Périphérique de `paddle_up` et `paddle_down`. Vide = le volant. Les deux commandes partagent un périphérique. Réglable dans **Assigner les commandes** |
 | `ffb_gain` | 100 | Puissance globale de tous les effets envoyés au volant, de 0 à 100 % |
+| `steering_weight` | 65 | Résistance de la direction de 0 à 100 %, accrue à l'arrêt et moteur coupé. 0 la désactive |
 | `rack_ffb` | 0 | Active le couple estimé des pneus avant, les chocs et les vibrations de suspension. |
 | `rack_reverse` | 0 | Inverse le couple continu de la crémaillère pour un volant qui tire dans le sens du virage. |
 | `mode_combo` | vide | Boutons pressés ensemble pour changer de mode de boîte (vide = désactivé) |

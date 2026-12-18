@@ -1032,14 +1032,14 @@ index 40f91e46601a7e8b840747dd789a6f9d98850b1f..37b3ed60029cffb7227d77527ffcc665
  name = "windows"
  version = "0.61.3"
 diff --git a/launcher/src-tauri/Cargo.toml b/launcher/src-tauri/Cargo.toml
-index 03f56f0f47c32fab5b7cf9b0d31da5a9857880e9..8c2cfea179978327821e640485bc9681874eee92 100644
+index 03f56f0f47c32fab5b7cf9b0d31da5a9857880e9..62a5743ee95dd7dc71323f47de5b5a0b2ba5c8d7 100644
 --- a/launcher/src-tauri/Cargo.toml
 +++ b/launcher/src-tauri/Cargo.toml
 @@ -27,4 +27,5 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
  rustix = { version = "1", features = ["process", "fs"] }
  
  [target.'cfg(windows)'.dependencies]
-+wheel-core = { path = "../../../GTA VI Wheel RSF/crates/wheel-core" }
++wheel-core = { path = "../../../Grand-Slop-Racing-VI/crates/wheel-core" }
  windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Wdk_Graphics_Direct3D"] }
 diff --git a/launcher/src-tauri/src/main.rs b/launcher/src-tauri/src/main.rs
 index ba7343f2e4e6ceb9d5b32d7b92eb917fd91765b3..b2fe1aa2e8ac4c97c5c1405f417f63b2fcf922c6 100644
@@ -1500,10 +1500,10 @@ index 0000000000000000000000000000000000000000..2671486fc3dbf08a870ec36c19616739
 +}
 diff --git a/launcher/src-tauri/src/mods/wheel_settings.rs b/launcher/src-tauri/src/mods/wheel_settings.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef67310ac99498e68dba901b45dca198b3e526ba
+index 0000000000000000000000000000000000000000..387d9c983b676f1dc29a36f427292e4743ff54c8
 --- /dev/null
 +++ b/launcher/src-tauri/src/mods/wheel_settings.rs
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,307 @@
 +use std::path::{Path, PathBuf};
 +
 +use anyhow::{Context, Result, ensure};
@@ -1550,6 +1550,7 @@ index 0000000000000000000000000000000000000000..ef67310ac99498e68dba901b45dca198
 +    ("ffb", "1", Flag),
 +    ("rack_ffb", "0", Flag),
 +    ("ffb_gain", "100", PERCENT),
++    ("steering_weight", "65", PERCENT),
 +    (
 +        "feel_preset",
 +        "off",
@@ -1811,10 +1812,10 @@ index 0000000000000000000000000000000000000000..ef67310ac99498e68dba901b45dca198
 +    Ok(payload(&bytes))
 +}
 diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
-index 6364f3d38a63b8699f510cf019ab6e27b5ec2c29..d4b9c13b9fe0b82eebf8f6919d2ead6674ca4f2b 100644
+index 6364f3d38a63b8699f510cf019ab6e27b5ec2c29..27a5137a58549ed3176add6622c825ee9f4e92bc 100644
 --- a/launcher/src/locales/ru.ts
 +++ b/launcher/src/locales/ru.ts
-@@ -1,5 +1,79 @@
+@@ -1,5 +1,80 @@
  // English keys are also the fallback strings used by the launcher.
  export default {
 +  "Assign": "Назначить",
@@ -1840,6 +1841,7 @@ index 6364f3d38a63b8699f510cf019ab6e27b5ec2c29..d4b9c13b9fe0b82eebf8f6919d2ead66
 +  "Enable force feedback": "Включить обратную связь",
 +  "Rack torque": "Момент на рулевой рейке",
 +  "Overall force strength (%)": "Общая сила отдачи (%)",
++  "Steering weight (%)": "Тяжесть руля (%)",
 +  "Driving feel": "Стиль отдачи",
 +  "Rally": "Ралли",
 +  "Sport": "Спорт",
@@ -2177,10 +2179,10 @@ index 0000000000000000000000000000000000000000..21d0a832de90ca26fb52fec42fc1507b
 +}
 diff --git a/launcher/src/wheel-settings.ts b/launcher/src/wheel-settings.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8aaabe456d2a2b2d787db4be4fba4d348eb36a7
+index 0000000000000000000000000000000000000000..fc4cb01a4fb60911209dc696d71ae83e1aad296a
 --- /dev/null
 +++ b/launcher/src/wheel-settings.ts
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,401 @@
 +import { icons } from './controls'
 +import { t } from './i18n'
 +import { wheelSettingsTitle } from './mods'
@@ -2217,6 +2219,7 @@ index 0000000000000000000000000000000000000000..d8aaabe456d2a2b2d787db4be4fba4d3
 +    ['ffb', 'Enable force feedback', 'switch'],
 +    ['rack_ffb', 'Rack torque', 'switch'],
 +    ['ffb_gain', 'Overall force strength (%)', [0, 100, 1]],
++    ['steering_weight', 'Steering weight (%)', [0, 100, 1]],
 +    ['feel_preset', 'Driving feel', { choices: [
 +      ['off', 'Off'], ['rally', 'Rally'], ['sport', 'Sport'], ['drift', 'Drift'],
 +      ['city', 'City'], ['muscle', 'Muscle car'], ['supercar', 'Supercar'], ['suv', 'SUV'],
@@ -2582,7 +2585,7 @@ index 0000000000000000000000000000000000000000..d8aaabe456d2a2b2d787db4be4fba4d3
 +  }
 +}
 diff --git a/launcher/tests/mods.test.mjs b/launcher/tests/mods.test.mjs
-index ca6ec2400f417a0e6cf0e5e7750a0bcd8327bf39..75340f2149148c3d46a29ea113ce480942f63d41 100644
+index ca6ec2400f417a0e6cf0e5e7750a0bcd8327bf39..f7476f91ef08a050f416e66a8930d5ad3e90204d 100644
 --- a/launcher/tests/mods.test.mjs
 +++ b/launcher/tests/mods.test.mjs
 @@ -6,10 +6,11 @@ import { runtimePlan, vendor } from '../src/runtimePlan.ts'
@@ -2598,7 +2601,7 @@ index ca6ec2400f417a0e6cf0e5e7750a0bcd8327bf39..75340f2149148c3d46a29ea113ce4809
  
  function fixture() {
    return {
-@@ -57,6 +58,41 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
+@@ -57,6 +58,43 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
    assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
  })
  
@@ -2619,11 +2622,13 @@ index ca6ec2400f417a0e6cf0e5e7750a0bcd8327bf39..75340f2149148c3d46a29ea113ce4809
 +  globalThis.document = { documentElement: {} }
 +  await setLanguage('ru')
 +  const html = renderWheelFields({
-+    rack_ffb: '1', ffb_gain: '25', steer: 'X-', device: '<b>MOZA</b>', shifter: '8,1,2,3,4,5,6',
++    rack_ffb: '1', ffb_gain: '25', steering_weight: '65', steer: 'X-', device: '<b>MOZA</b>', shifter: '8,1,2,3,4,5,6',
 +  })
-+  assert.match(html, /Момент на руле в стиле RSF/)
++  assert.match(html, /Момент на рулевой рейке/)
++  assert.match(html, /Тяжесть руля/)
 +  assert.match(html, /id="wheel-setting-rack_ffb"[^>]* checked/)
 +  assert.match(html, /id="wheel-setting-ffb_gain"[^>]* value="25"/)
++  assert.match(html, /id="wheel-setting-steering_weight"[^>]* value="65"/)
 +  assert.match(html, /value="X-" selected/)
 +  assert.match(html, /data-wheel-gear="0"[^>]*max="128"[^>]*value="8"/)
 +  assert.match(html, /&lt;b&gt;MOZA&lt;\/b&gt;/)
