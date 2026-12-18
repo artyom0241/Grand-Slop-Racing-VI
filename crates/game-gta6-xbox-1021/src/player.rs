@@ -502,8 +502,13 @@ pub fn player_vehicle() -> Option<PlayerVehicle> {
 /// Rigid vehicle pose for the render thread, checked against the currently published driver seat.
 #[cfg(windows)]
 pub fn camera_body(seat: PlayerVehicle) -> Option<[[f32; 3]; 4]> {
-    let Stable::Read(Some(matrix)) = stable_matrix(|| read_entity_matrix(&read_guarded, seat.ptr as u64, true))
-    else {
+    let address = seat.ptr.checked_add(ENTITY_MATRIX as usize)?;
+    let Stable::Read(Some(matrix)) = stable_matrix(|| {
+        let mut bytes = [0u8; 64];
+        crate::image::read_into(address, &mut bytes)
+            .then(|| decode_entity_matrix(&bytes, true))
+            .flatten()
+    }) else {
         return None;
     };
     (matrix.plausible() && player_vehicle() == Some(seat)).then_some(matrix.rows)
@@ -1294,6 +1299,10 @@ pub(crate) fn read_matrix(read: Read, veh: u64) -> Option<Matrix> {
 
 fn read_entity_matrix(read: Read, veh: u64, world_position: bool) -> Option<Matrix> {
     let bytes = read(veh.checked_add(ENTITY_MATRIX)?, 64)?;
+    decode_entity_matrix(&bytes, world_position)
+}
+
+fn decode_entity_matrix(bytes: &[u8], world_position: bool) -> Option<Matrix> {
     let f = |i: usize| -> Option<f32> { Some(f32::from_le_bytes(bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?)) };
     let row = |r: usize| -> Option<[f32; 3]> { Some([f(r * 4)?, f(r * 4 + 1)?, f(r * 4 + 2)?]) };
     let mut position = row(3)?;

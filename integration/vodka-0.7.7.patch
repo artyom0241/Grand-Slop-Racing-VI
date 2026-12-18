@@ -1,5 +1,5 @@
 diff --git a/apps/larp/src/first_person_fov.rs b/apps/larp/src/first_person_fov.rs
-index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe71d4afa38 100644
+index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757e3ee2a8f 100644
 --- a/apps/larp/src/first_person_fov.rs
 +++ b/apps/larp/src/first_person_fov.rs
 @@ -1,4 +1,4 @@
@@ -8,18 +8,19 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
  //!
  //! References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
  //! 83a740dc, README (nominal vertical FOV and lens scaling), and
-@@ -7,8 +7,10 @@
+@@ -7,8 +7,11 @@
  //! See also larpcity/larp#490 for the horizontal 16:9 convention.
  
  use larp_loader::callhook::{self, Regs};
-+use std::cell::Cell;
++use std::cell::{Cell, UnsafeCell};
++use std::mem::MaybeUninit;
  use std::sync::OnceLock;
  use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::time::{Duration, Instant};
  
  const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
  const PUBLISH_CALL: usize = 0x00c6_cb20;
-@@ -22,11 +24,17 @@ const GAMEPLAY_VTABLE: usize = 0x065b_6020;
+@@ -22,10 +25,31 @@ const GAMEPLAY_VTABLE: usize = 0x065b_6020;
  const GAMEPLAY: usize = 0x099f_ece8;
  const DIRECTOR: usize = 0x098c_14e8;
  const DIRECTORS: usize = 0x098c_14f4;
@@ -29,15 +30,29 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
  const CAMERAS: usize = 0x098c_15b4;
 +const DIRECTOR_GAP: Duration = Duration::from_millis(600);
  static BASE: AtomicUsize = AtomicUsize::new(0);
- 
++static RENDER_BASE: AtomicUsize = AtomicUsize::new(0);
++const SCENE_CAMERA_CALL: usize = 0x00a8_1ae1;
++const SCENE_CAMERA: usize = 0x011c_68f0;
++const VIEWPORT_CAMERA_CALL: usize = 0x00a8_1b24;
++const VIEWPORT_CAMERA: usize = 0x04a2_47e0;
++const RENDER_CAMERA_AT: usize = 0x30;
++const SCENE_FOCUS_AT: usize = 0x20;
++const RENDER_CAMERA_SIZE: usize = 0xb0;
++
++#[repr(align(16))]
++struct CameraBuffer([MaybeUninit<u8>; RENDER_CAMERA_SIZE]);
++
 +thread_local! {
 +    static LAST_DRIVING_SHOT: Cell<Option<Instant>> = const { Cell::new(None) };
++    static RENDER_POSE: Cell<Option<[f32; 13]>> = const { Cell::new(None) };
++    static VIEWPORT_BUFFER: UnsafeCell<CameraBuffer> = const {
++        UnsafeCell::new(CameraBuffer([MaybeUninit::uninit(); RENDER_CAMERA_SIZE]))
++    };
 +}
-+
+ 
  fn trace_lens() -> bool {
      static TRACE: OnceLock<bool> = OnceLock::new();
-     *TRACE.get_or_init(|| std::env::var("LARP_TRACE_FOV").as_deref() == Ok("1"))
-@@ -68,6 +76,10 @@ impl Selection {
+@@ -68,6 +92,10 @@ impl Selection {
              && matches!(self.class, 0x1f13_c983 | 0xa2e9_2989)
      }
  
@@ -48,7 +63,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
      /// # Safety
      /// A live gameplay selection with its director and a live or null view.
      unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
-@@ -100,10 +112,31 @@ impl Selection {
+@@ -100,10 +128,31 @@ impl Selection {
      }
  }
  
@@ -81,7 +96,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
      // SAFETY: the list counts, winners and class have just been committed
      // by 0xc6c9a7..0xc6caf5. All globals are in this build's mapped data.
      let selected = unsafe {
-@@ -131,10 +164,10 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+@@ -131,10 +180,10 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
              );
          }
      }
@@ -95,7 +110,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
      // SAFETY: same zero-argument accessor as the F7 selector.
      let view_state =
          unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
-@@ -143,6 +176,57 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+@@ -143,6 +192,108 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
      unsafe { selected.lens(base, view_state()) }
  }
  
@@ -143,17 +158,68 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
 +    true
 +}
 +
-+fn vehicle_frame_enabled(world_position: bool, legacy_driving_shot: impl FnOnce() -> bool) -> bool {
-+    // The world-space provider tracks the actual driver and releases the view
-+    // on exit. The selected director can be a temporary chase or impact shot
-+    // even while the player is still driving.
-+    world_position || legacy_driving_shot()
++unsafe extern "C" fn before_scene_camera(regs: *mut Regs) {
++    RENDER_POSE.set(None);
++    let base = RENDER_BASE.load(Ordering::Acquire);
++    // SAFETY: both hooks receive the saved registers of the render update.
++    let saved = unsafe { &*regs };
++    let caller_sp = std::ptr::addr_of!(saved.ret) as usize + size_of::<u64>();
++    if base == 0
++        || saved.ret as usize != base + SCENE_CAMERA_CALL + 5
++        || saved.rcx as usize != caller_sp + RENDER_CAMERA_AT
++        || saved.r9 as usize != caller_sp + SCENE_FOCUS_AT
++    {
++        return;
++    }
++    let Some(pose) = crate::mods::vehicle_camera(true) else { return };
++    // SAFETY: the caller has copied exactly four aligned transform rows into
++    // this temporary. Its vertical FOV is passed separately in xmm1.
++    let frame = unsafe { &mut *(saved.rcx as *mut [[f32; 4]; 4]) };
++    let mut fov = 0.0;
++    if apply_vehicle(frame, &mut fov, pose, true) {
++        // SAFETY: the checked r9 argument is the caller's four-float focus point.
++        let focus = unsafe { &mut *(saved.r9 as *mut [f32; 4]) };
++        focus[..3].copy_from_slice(&pose[9..12]);
++        // SAFETY: callhook preserves the saved register area until we return.
++        unsafe { Regs::set_xmm_f32(regs, 1, fov) };
++        RENDER_POSE.set(Some(pose));
++    }
++}
++
++unsafe extern "C" fn before_viewport_camera(regs: *mut Regs) {
++    let Some(pose) = RENDER_POSE.take() else { return };
++    let base = RENDER_BASE.load(Ordering::Acquire);
++    // SAFETY: the hook receives saved registers from this render call.
++    let regs = unsafe { &mut *regs };
++    let caller_sp = std::ptr::addr_of!(regs.ret) as usize + size_of::<u64>();
++    if base == 0
++        || regs.ret as usize != base + VIEWPORT_CAMERA_CALL + 5
++        || regs.rcx as usize != caller_sp + RENDER_CAMERA_AT
++    {
++        return;
++    }
++    VIEWPORT_BUFFER.with(|buffer| {
++        // Use a separate argument for the viewport builder. The caller may
++        // later publish its original stack copy back to the gameplay director.
++        // The builder reads the argument synchronously and copies its data.
++        // SAFETY: the pinned caller initializes this aligned camera record.
++        // The buffer is private to this render thread until the call returns.
++        let copy = unsafe { std::ptr::addr_of_mut!((*buffer.get()).0).cast::<u8>() };
++        unsafe { std::ptr::copy_nonoverlapping(regs.rcx as *const u8, copy, RENDER_CAMERA_SIZE) };
++        let frame = unsafe { &mut *copy.cast::<[[f32; 4]; 4]>() };
++        let lens = unsafe { &mut *copy.add(FOV).cast::<f32>() };
++        if apply_vehicle(frame, lens, pose, true) {
++            regs.rcx = copy as u64;
++            static ACTIVE_LOGGED: std::sync::Once = std::sync::Once::new();
++            ACTIVE_LOGGED.call_once(|| tracing::info!("Wheel vehicle camera applied to scene and viewport"));
++        }
++    });
 +}
 +
  fn apply(lens: &mut f32, native: f32, horizontal: f32) {
      // A different value is a later override or a reused, already adjusted
      // frame. Never derive a new angle from our previous output.
-@@ -154,12 +238,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
+@@ -154,12 +305,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
  }
  
  unsafe extern "C" fn before_publish(regs: *mut Regs) {
@@ -166,7 +232,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
      let base = BASE.load(Ordering::Acquire);
      // SAFETY: callhook stores the original return slot at the end of Regs.
      let regs = unsafe { &*regs };
-@@ -170,11 +248,38 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
+@@ -170,11 +315,34 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
      {
          return;
      }
@@ -175,7 +241,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
 -        // SAFETY: RCX points at the caller's aligned, private stack frame.
 -        // Only this field changes. The title publishes it at 0xf5202a.
 -        let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
-+    let vehicle = crate::mods::vehicle_camera();
++    let vehicle = crate::mods::vehicle_camera(false);
 +    if vehicle.is_none() {
 +        LAST_DRIVING_SHOT.with(|last| last.set(None));
 +    }
@@ -186,14 +252,10 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
 +    // SAFETY: RCX points at the caller's aligned, private stack frame. The lens
 +    // lies beyond the 64-byte transform. The title publishes both at 0xf5202a.
 +    let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
-+    if let Some((vehicle, world_position)) = vehicle
-+        && vehicle_frame_enabled(world_position, || unsafe { driving_shot(base, selection(base)) })
-+    {
++    if let Some(vehicle) = vehicle && unsafe { driving_shot(base, selection(base)) } {
 +        let frame = unsafe { &mut *(regs.rcx as *mut [[f32; 4]; 4]) };
 +        let stock_position = frame[3];
-+        if apply_vehicle(frame, lens, vehicle, world_position) {
-+            static ACTIVE_LOGGED: std::sync::Once = std::sync::Once::new();
-+            ACTIVE_LOGGED.call_once(|| tracing::info!("Wheel vehicle camera published"));
++        if apply_vehicle(frame, lens, vehicle, false) {
 +            return;
 +        }
 +        if trace_lens() {
@@ -210,7 +272,47 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
          let before = *lens;
          apply(lens, native, horizontal);
          if trace_lens() {
-@@ -207,6 +312,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
+@@ -193,6 +361,28 @@ fn supported(hash: &str) -> bool {
+     hash.eq_ignore_ascii_case(BUILD)
+ }
+ 
++/// # Safety
++/// `base` is the idle, hash-verified title image.
++unsafe fn install_render_camera(base: usize) -> anyhow::Result<()> {
++    const CHECKS: &[(usize, &[u8])] = &[
++        // lea rcx,[rsp+30h]; lea r9,[rsp+20h] before the scene calculation.
++        (SCENE_CAMERA_CALL - 18, &[0x48, 0x8d, 0x4c, 0x24, 0x30, 0x4c, 0x8d, 0x4c, 0x24, 0x20]),
++        // lea rdi,[rsp+30h], then a copy of the native camera into the same slot.
++        (0x00a8_1afb, &[0x48, 0x8d, 0x7c, 0x24, 0x30, 0x48, 0x89, 0xf9]),
++        (VIEWPORT_CAMERA_CALL - 6, &[0x48, 0x89, 0xf9, 0x49, 0x89, 0xf0]),
++    ];
++    for &(rva, expected) in CHECKS {
++        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
++        anyhow::ensure!(found == expected, "unexpected render camera code at title+{rva:#x}");
++    }
++    unsafe {
++        callhook::redirect_call(base + SCENE_CAMERA_CALL, base + SCENE_CAMERA, before_scene_camera)?;
++        callhook::redirect_call(base + VIEWPORT_CAMERA_CALL, base + VIEWPORT_CAMERA, before_viewport_camera)?;
++    }
++    RENDER_BASE.store(base, Ordering::Release);
++    Ok(())
++}
++
+ /// Called only after the selector hook succeeds, before title startup.
+ ///
+ /// # Safety
+@@ -201,12 +391,18 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
+     if base == 0 || !supported(hash) {
+         return;
+     }
++    if let Err(err) = unsafe { install_render_camera(base) } {
++        tracing::warn!("Wheel vehicle camera disabled: {err}");
++    } else {
++        tracing::info!("Wheel vehicle camera render handoffs installed");
++    }
+     // lea rcx,[rsp+1d0h] immediately before the sole call to the publisher.
+     // Check the stack argument, the publisher's copy and the FOV store.
+     const CHECKS: &[(usize, &[u8])] = &[
          (PUBLISH_CALL - 8, &[0x48, 0x8d, 0x8c, 0x24, 0xd0, 1, 0, 0]),
          (0x00f5_202a, &[0xe8, 0x81, 0xd8, 0x45, 0x04]),
          (0x053a_fac5, &[0xc5, 0xfa, 0x11, 0x41, 0x50]),
@@ -218,7 +320,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
          (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
      ];
      for &(rva, expected) in CHECKS {
-@@ -275,6 +381,54 @@ mod tests {
+@@ -275,6 +471,86 @@ mod tests {
          }
      }
  
@@ -237,10 +339,42 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
 +    }
 +
 +    #[test]
-+    fn world_space_mount_does_not_consult_the_director() {
-+        assert!(vehicle_frame_enabled(true, || panic!("stock director is irrelevant")));
-+        assert!(!vehicle_frame_enabled(false, || false));
-+        assert!(vehicle_frame_enabled(false, || true));
++    fn scene_and_viewport_use_one_mount_on_top_of_different_native_positions() {
++        let mut scene = [[0.0; 4]; 4];
++        scene[3] = pack_position([20.0, 50.0, 18.0]);
++        let mount = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 319.875, -319.875, 4.0, 50.0];
++        let mut scene_fov = 65.0;
++        assert!(apply_vehicle(&mut scene, &mut scene_fov, mount, true));
++
++        // Reproduce the thunk's return slot and the viewport caller's aligned camera.
++        #[repr(align(16))]
++        struct Stack([u8; 0x140]);
++        let mut stack = Stack([0; 0x140]);
++        let base = 0x1000_0000;
++        let regs = unsafe { stack.0.as_mut_ptr().add(8).cast::<Regs>() };
++        let original = unsafe { stack.0.as_mut_ptr().add(0x50 + RENDER_CAMERA_AT) };
++        let native_position = pack_position([7.0, -90.0, 42.0]);
++        unsafe {
++            (*regs).ret = (base + VIEWPORT_CAMERA_CALL + 5) as u64;
++            (*regs).rcx = original as u64;
++            original.add(0x30).cast::<[f32; 4]>().write(native_position);
++            original.add(FOV).cast::<f32>().write(75.0);
++        }
++        RENDER_POSE.set(Some(mount));
++        RENDER_BASE.store(base, Ordering::Release);
++        unsafe { before_viewport_camera(regs) };
++        RENDER_BASE.store(0, Ordering::Release);
++
++        let copy = unsafe { (*regs).rcx as *const u8 };
++        assert_ne!(copy, original);
++        let viewport = unsafe { copy.cast::<[[f32; 4]; 4]>().read() };
++        let viewport_fov = unsafe { copy.add(FOV).cast::<f32>().read() };
++        assert_eq!(scene.map(|r| r.map(f32::to_bits)), viewport.map(|r| r.map(f32::to_bits)));
++        assert_eq!(scene_fov, viewport_fov);
++        let original_position = unsafe { original.add(0x30).cast::<[f32; 4]>().read() };
++        assert_eq!(original_position.map(f32::to_bits), native_position.map(f32::to_bits));
++        assert_eq!(unsafe { original.add(FOV).cast::<f32>().read() }, 75.0);
++        assert_eq!(RENDER_POSE.take(), None);
 +    }
 +
 +    #[test]
@@ -274,29 +408,32 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe7
      fn requires_a_current_first_person_view_and_matching_child() {
          let mut director = [0usize; 0x918 / 8];
 diff --git a/apps/larp/src/mods.rs b/apps/larp/src/mods.rs
-index 78ce9e1bfff17f9872535b414ce043d588d77e76..7784277623a85272e6e32c940d5c4df8153173c8 100644
+index 78ce9e1bfff17f9872535b414ce043d588d77e76..7ecb2c9e9c990ab937ab5bdb07fb4b3f29e88cd0 100644
 --- a/apps/larp/src/mods.rs
 +++ b/apps/larp/src/mods.rs
-@@ -20,6 +20,18 @@ use std::path::{Path, PathBuf};
+@@ -20,6 +20,21 @@ use std::path::{Path, PathBuf};
  /// Plugin hosts that load the `.asi` files beside them themselves.
  const ASI_HOSTS: &[&str] = &["vicehook.dll"];
  
 +type VehicleCameraApi = unsafe extern "system" fn(*mut f32, u32) -> u32;
 +static VEHICLE_CAMERA: std::sync::OnceLock<(VehicleCameraApi, bool)> = std::sync::OnceLock::new();
 +
-+/// The second result marks a V2 pose in absolute world coordinates.
-+pub fn vehicle_camera() -> Option<([f32; 13], bool)> {
-+    let &(callback, world_position) = VEHICLE_CAMERA.get()?;
++/// Each handoff requests only the coordinate convention it can consume.
++pub fn vehicle_camera(world_position: bool) -> Option<[f32; 13]> {
++    let &(callback, world) = VEHICLE_CAMERA.get()?;
++    if world != world_position {
++        return None;
++    }
 +    let mut frame = [0.0; 13];
 +    // SAFETY: the mod's versioned export writes at most 13 floats, owned by this call.
 +    let ready = unsafe { callback(frame.as_mut_ptr(), frame.len() as u32) };
-+    (ready == 1).then_some((frame, world_position))
++    (ready == 1).then_some(frame)
 +}
 +
  /// What happened to one mod file in [`load_folders`].
  #[derive(Debug, PartialEq, Eq)]
  enum ModEvent {
-@@ -40,6 +52,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
+@@ -40,6 +55,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
      unsafe extern "system" {
          fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
          fn GetLastError() -> u32;
@@ -304,7 +441,7 @@ index 78ce9e1bfff17f9872535b414ce043d588d77e76..7784277623a85272e6e32c940d5c4df8
      }
      let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
      // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
-@@ -48,6 +61,34 @@ fn load_library(path: &Path) -> Result<(), u32> {
+@@ -48,6 +64,34 @@ fn load_library(path: &Path) -> Result<(), u32> {
          // SAFETY: plain query of this thread's last error.
          Err(unsafe { GetLastError() })
      } else {
@@ -638,6 +775,60 @@ index 0000000000000000000000000000000000000000..061ff64b7934862ac467463a1f16380a
 +        assert!(decode("0\tbad\nWheel\nFooter").is_none());
 +    }
 +}
+diff --git a/crates/larp-loader/src/callhook.rs b/crates/larp-loader/src/callhook.rs
+index 86b5d8c5371f2756a1b730294bf0792752e84d36..85a969d742b6b077d4910ecf2e825399a9ebd5eb 100644
+--- a/crates/larp-loader/src/callhook.rs
++++ b/crates/larp-loader/src/callhook.rs
+@@ -42,6 +42,22 @@ pub struct Regs {
+     pub ret: u64,
+ }
+ 
++const BEFORE_SAVE_AREA: u32 = 0x88;
++const BEFORE_XMM: u8 = 0x20;
++
++impl Regs {
++    /// Replaces the scalar argument in a saved volatile XMM register.
++    ///
++    /// # Safety
++    /// The pointer must come from a live before-hook thunk built by this module.
++    pub unsafe fn set_xmm_f32(regs: *mut Self, register: usize, value: f32) {
++        assert!(register < 6);
++        let offset = BEFORE_XMM as usize + 16 * register;
++        // SAFETY: the thunk allocated BEFORE_SAVE_AREA below its GPR saves.
++        unsafe { regs.cast::<u8>().sub(BEFORE_SAVE_AREA as usize).add(offset).cast::<f32>().write(value) };
++    }
++}
++
+ /// Called before the hooked code, with the saved registers.
+ pub type Before = unsafe extern "C" fn(*mut Regs);
+ /// Called when a function whose return an [`after_stub`] took returns:
+@@ -59,18 +75,21 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
+ /// `resume`. Position independent.
+ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+-    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
++    c.extend([0x48, 0x81, 0xEC]); // sub rsp, BEFORE_SAVE_AREA
++    c.extend(BEFORE_SAVE_AREA.to_le_bytes());
+     for x in 0..6u8 {
+-        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
++        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, BEFORE_XMM + 0x10 * x]); // movdqu [rsp+..], xmmN
+     }
+-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
++    c.extend([0x48, 0x8D, 0x8C, 0x24]); // lea rcx, [rsp+BEFORE_SAVE_AREA]: the saved registers
++    c.extend(BEFORE_SAVE_AREA.to_le_bytes());
+     c.extend([0x48, 0xB8]);
+     c.extend((before as u64).to_le_bytes()); // mov rax, before
+     c.extend([0xFF, 0xD0]); // call rax
+     for x in 0..6u8 {
+-        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
++        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, BEFORE_XMM + 0x10 * x]); // movdqu xmmN, [rsp+..]
+     }
+-    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
++    c.extend([0x48, 0x81, 0xC4]); // add rsp, BEFORE_SAVE_AREA
++    c.extend(BEFORE_SAVE_AREA.to_le_bytes());
+     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+     c.extend(replaced);
+     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
 diff --git a/launcher/src-tauri/Cargo.lock b/launcher/src-tauri/Cargo.lock
 index 40f91e46601a7e8b840747dd789a6f9d98850b1f..37b3ed60029cffb7227d77527ffcc665d25f94c9 100644
 --- a/launcher/src-tauri/Cargo.lock
