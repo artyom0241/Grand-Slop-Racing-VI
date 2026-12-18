@@ -7,7 +7,7 @@ Windows driving mod with force feedback, independent USB wheel and pedal inputs,
 ## Setup
 
 1. Use **VODKA Launcher 0.7.7** with the [bundled integration patch](integration/vodka-0.7.7.patch). The mod targets build **1.0.2.1**. The patch adds the launcher settings, the in-game **Wheel** tab, and the camera integration.
-2. Build the mod on Windows with `cargo build --locked --release -p port-vodka`, or download the Windows artifact from [Actions](https://github.com/artyom0241/Grand-Slop-Racing-VI/actions). Copy the DLL from `target/release` or the artifact into the launcher's `mods` folder. Keep its original filename. Turn on **Native mods**.
+2. Download the Windows ZIP from [Releases](https://github.com/artyom0241/Grand-Slop-Racing-VI/releases) or build the mod with `cargo build --locked --release -p port-vodka`. Copy the DLL from the ZIP or `target/release` into the launcher's `mods` folder. Keep its original filename. Turn on **Native mods**.
 3. On the **Mods** page, click the gear next to the mod. Select **Assign** beside a control, then move the wheel, a pedal, the shifter, or the handbrake. The launcher detects the device and input.
 4. In game, press **F10** and open **Wheel**. Use **Cameras** for the hood and dashboard views or **HUD & LEDs** for the input display, its size, and its position.
 
