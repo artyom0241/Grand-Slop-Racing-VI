@@ -13,6 +13,8 @@ Windows driving mod with force feedback, independent USB wheel and pedal inputs,
 
 To build the integration, place the VODKA 0.7.7 checkout alongside the `Grand-Slop-Racing-VI` checkout. In the VODKA checkout, run `git apply ../Grand-Slop-Racing-VI/integration/vodka-0.7.7.patch`, then build the portable package with `.\scripts\build-release.ps1 -AllowDirty -SkipInstaller`.
 
+The integration patch includes the Radeon startup fix for hardware ray tracing. To apply it to an existing VODKA 0.7.7 installation, copy the installed `shader-replace` directory, then replace the eight matching files in the copy with the files from `shader-overrides` in the release ZIP. In VODKA, select the copied directory under **Settings → Advanced → Shader replacements**.
+
 ## Recommended force feedback
 
 These are the settings used with the MOZA R12 Base. When applying the [INI profile](dist/ffb-recommended.ini) manually, update the matching keys in the mod's existing INI to keep your bindings. Rack direction depends on the wheel base. Use the direction that produces self-centering in a steady turn. The rack model keeps its own protection against runaway torque even with the standard-mode guard off.
@@ -21,15 +23,17 @@ These are the settings used with the MOZA R12 Base. When applying the [INI profi
 | --- | --- |
 | Force feedback | On |
 | Feel preset | Sport |
-| Overall gain | 55% |
-| Steering weight | 65% |
+| Overall gain | 65% |
+| Steering weight | 100% |
 | Rack torque | On |
 | Reverse rack torque | On (MOZA R12 Base) |
 | Fade-in, standard guard, automatic steering follow | Off |
 | Spring, damper, soft clip | 0 |
 | Rumble | 60% |
-| Tyre feel | 40% |
+| Tyre feel | 60% |
 | Road feel | 1.2 |
+| Surface feel | 60% |
+| Weather feel | 70% |
 | Engine feel | 30% |
 | Damage feel | 75% |
 | Air feel | 70% |

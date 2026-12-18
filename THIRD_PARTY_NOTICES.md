@@ -14,3 +14,5 @@ The December 18, 2026 modifications include a front-tyre steering-rack model and
 ## Launcher integration
 
 The bundled patch modifies VODKA 0.7.7, tag commit `6a4f304a73eb96a7ba3504a956ec93f4d6527614`. It adds the **Mods** settings dialog and input capture, **Wheel** in the in-game settings, and the camera handoff. The patch and modified launcher source use GPL-3.0-or-later. [VODKA 0.7.7 source and license](https://github.com/skuza-oss/vodka/tree/v0.7.7).
+
+The eight compiled shader overrides in the release archive use the ray-query hit checks from [VODKA pull request #3699](https://github.com/skuza-oss/vodka/pull/3699) by Vados2343 and the VODKA contributors. Their corresponding HLSL changes are included in the bundled integration patch.
