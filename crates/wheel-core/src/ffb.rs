@@ -202,10 +202,12 @@ pub fn compute_rack(car: &CarState, wheel_deg: f32, lock_deg: f32, motion: Optio
     let sat = sat * (centre_blend + (1.0 - centre_blend) * slide);
     let load = car.tyres.filter(|t| t.state.forward()).map_or(0.0, |t| crate::rack::rolling_load(&t.state, accel));
     let rolling = load * crate::tyre::speed_fade(speed) * (s.tyre_feel as f32 / 100.0);
-    // A small caster cue supplies resistance even near neutral slip. It follows
-    // front contact load and yields to the tyre cue during a rear slide.
+    // Keep some restoring stiffness while the measured slip is faded near
+    // centre. The odd curve starts at zero and yields as the tyres take over.
+    let centre_load = rolling * at_speed * (1.0 - centre_blend) * (1.0 - slide);
+    let centre_caster = -wheel_deg / (8.0 + wheel_deg.abs()) * 0.085 * centre_load;
     let caster = -(wheel_deg / 75.0).clamp(-1.0, 1.0) * rolling * (0.085 + 0.12 * at_speed) * (1.0 - slide);
-    let raw_torque = if front_airborne { 0.0 } else { sat * (1.0 + 0.65 * at_speed) + caster + steady.pull };
+    let raw_torque = if front_airborne { 0.0 } else { sat * (1.0 + 0.65 * at_speed) + caster + centre_caster + steady.pull };
     // A small parking force covers speeds at which slip is undefined. At road speed the rack does the centring.
     let parking = if front_airborne { 0.0 } else { s.spring as f32 * 0.25 * (1.0 - crate::tyre::speed_fade(speed).max(steady.blend)) };
     let spring_coeff = spring_with_stop(parking, car.past_lock_deg);
@@ -236,7 +238,7 @@ pub fn compute_rack(car: &CarState, wheel_deg: f32, lock_deg: f32, motion: Optio
             spring_coeff,
             spring_sat: 10_000,
             damper_coeff: damper((speed / 80.0).min(1.0), 1.0, s)
-                .saturating_add((rolling * (400.0 + 2400.0 * at_speed)).round() as i32)
+                .saturating_add((rolling * (400.0 + 2400.0 * at_speed) + 1500.0 * centre_load).round() as i32)
                 .min(10_000),
             steering_friction: 0,
             constant,
@@ -882,6 +884,28 @@ mod tests {
         let gas = compute_rack(&car, 50.0, 450.0, Some((70.0, 15.0)), &s).base;
         assert!(brake.constant.abs() > coast.constant.abs() && coast.constant.abs() > gas.constant.abs());
         assert!(brake.damper_coeff > coast.damper_coeff && coast.damper_coeff > gas.damper_coeff);
+    }
+
+    #[test]
+    fn the_rack_resists_small_steering_corrections_at_speed() {
+        let s = Settings { rack_ffb: true, tyre_feel: 48, spring: 0, damper: 0, ..Default::default() };
+        let effect = |speed, angle| {
+            let car = CarState {
+                tyres: Some(crate::tyre::TyreFeel { state: crate::tyre::test_state(speed, 0.0), ..Default::default() }),
+                ..Default::default()
+            };
+            compute_rack(&car, angle, 450.0, Some((speed, 0.0)), &s).base
+        };
+        let centre = effect(145.0, 0.0);
+        let first_degree = effect(145.0, 1.0).constant;
+        let fifth_degree = effect(145.0, 5.0).constant;
+        assert_eq!(centre.constant, 0);
+        assert_eq!(effect(145.0, -1.0).constant, -first_degree);
+        assert!((-80..=-45).contains(&first_degree));
+        assert!(fifth_degree < -180 && fifth_degree < first_degree);
+        assert!(effect(50.0, 1.0).constant.abs() < first_degree.abs());
+        assert!(centre.damper_coeff > effect(145.0, 40.0).damper_coeff + 500);
+        assert_eq!(effect(0.0, 5.0).constant, 0);
     }
 
     #[test]
