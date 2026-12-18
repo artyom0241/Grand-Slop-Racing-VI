@@ -1,5 +1,5 @@
 diff --git a/apps/larp/src/first_person_fov.rs b/apps/larp/src/first_person_fov.rs
-index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757e3ee2a8f 100644
+index 1f696749331352fcdc6c137e2e15c113ff3f83fc..d694e4804b09ffc4b0ce40d69b41fa9c93304e28 100644
 --- a/apps/larp/src/first_person_fov.rs
 +++ b/apps/larp/src/first_person_fov.rs
 @@ -1,4 +1,4 @@
@@ -12,15 +12,16 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
  //! See also larpcity/larp#490 for the horizontal 16:9 convention.
  
  use larp_loader::callhook::{self, Regs};
+-use std::sync::OnceLock;
 +use std::cell::{Cell, UnsafeCell};
 +use std::mem::MaybeUninit;
- use std::sync::OnceLock;
++use std::sync::{OnceLock, RwLock};
  use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::time::{Duration, Instant};
  
  const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
  const PUBLISH_CALL: usize = 0x00c6_cb20;
-@@ -22,10 +25,31 @@ const GAMEPLAY_VTABLE: usize = 0x065b_6020;
+@@ -22,10 +25,56 @@ const GAMEPLAY_VTABLE: usize = 0x065b_6020;
  const GAMEPLAY: usize = 0x099f_ece8;
  const DIRECTOR: usize = 0x098c_14e8;
  const DIRECTORS: usize = 0x098c_14f4;
@@ -38,6 +39,31 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
 +const RENDER_CAMERA_AT: usize = 0x30;
 +const SCENE_FOCUS_AT: usize = 0x20;
 +const RENDER_CAMERA_SIZE: usize = 0xb0;
++const POSE_LIFETIME: Duration = Duration::from_millis(600);
++const POSE_REUSE: Duration = Duration::from_millis(4);
++
++#[derive(Clone, Copy)]
++struct MountSample {
++    pose: Option<[f32; 13]>,
++    at: Instant,
++}
++
++static WORLD_MOUNT: RwLock<Option<MountSample>> = RwLock::new(None);
++
++fn world_mount() -> Option<[f32; 13]> {
++    let mut cached = WORLD_MOUNT.write().unwrap_or_else(std::sync::PoisonError::into_inner);
++    if let Some(sample) = *cached && sample.at.elapsed() < POSE_REUSE {
++        return sample.pose;
++    }
++    let pose = crate::mods::vehicle_camera(true);
++    *cached = Some(MountSample { pose, at: Instant::now() });
++    pose
++}
++
++pub(super) fn wheel_camera_active() -> bool {
++    WORLD_MOUNT.read().unwrap_or_else(std::sync::PoisonError::into_inner)
++        .is_some_and(|sample| sample.pose.is_some() && sample.at.elapsed() < POSE_LIFETIME)
++}
 +
 +#[repr(align(16))]
 +struct CameraBuffer([MaybeUninit<u8>; RENDER_CAMERA_SIZE]);
@@ -52,7 +78,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
  
  fn trace_lens() -> bool {
      static TRACE: OnceLock<bool> = OnceLock::new();
-@@ -68,6 +92,10 @@ impl Selection {
+@@ -68,6 +117,10 @@ impl Selection {
              && matches!(self.class, 0x1f13_c983 | 0xa2e9_2989)
      }
  
@@ -63,7 +89,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
      /// # Safety
      /// A live gameplay selection with its director and a live or null view.
      unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
-@@ -100,10 +128,31 @@ impl Selection {
+@@ -100,10 +153,31 @@ impl Selection {
      }
  }
  
@@ -96,7 +122,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
      // SAFETY: the list counts, winners and class have just been committed
      // by 0xc6c9a7..0xc6caf5. All globals are in this build's mapped data.
      let selected = unsafe {
-@@ -131,10 +180,10 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+@@ -131,10 +205,10 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
              );
          }
      }
@@ -110,7 +136,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
      // SAFETY: same zero-argument accessor as the F7 selector.
      let view_state =
          unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
-@@ -143,6 +192,108 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+@@ -143,6 +217,113 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
      unsafe { selected.lens(base, view_state()) }
  }
  
@@ -171,12 +197,17 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
 +    {
 +        return;
 +    }
-+    let Some(pose) = crate::mods::vehicle_camera(true) else { return };
++    let Some(pose) = world_mount() else {
++        larp_gpu::dlssfg::fixed_vehicle_camera(false);
++        return;
++    };
 +    // SAFETY: the caller has copied exactly four aligned transform rows into
 +    // this temporary. Its vertical FOV is passed separately in xmm1.
 +    let frame = unsafe { &mut *(saved.rcx as *mut [[f32; 4]; 4]) };
 +    let mut fov = 0.0;
-+    if apply_vehicle(frame, &mut fov, pose, true) {
++    let applied = apply_vehicle(frame, &mut fov, pose, true);
++    larp_gpu::dlssfg::fixed_vehicle_camera(applied);
++    if applied {
 +        // SAFETY: the checked r9 argument is the caller's four-float focus point.
 +        let focus = unsafe { &mut *(saved.r9 as *mut [f32; 4]) };
 +        focus[..3].copy_from_slice(&pose[9..12]);
@@ -219,7 +250,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
  fn apply(lens: &mut f32, native: f32, horizontal: f32) {
      // A different value is a later override or a reused, already adjusted
      // frame. Never derive a new angle from our previous output.
-@@ -154,12 +305,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
+@@ -154,12 +335,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
  }
  
  unsafe extern "C" fn before_publish(regs: *mut Regs) {
@@ -232,7 +263,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
      let base = BASE.load(Ordering::Acquire);
      // SAFETY: callhook stores the original return slot at the end of Regs.
      let regs = unsafe { &*regs };
-@@ -170,11 +315,34 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
+@@ -170,11 +345,43 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
      {
          return;
      }
@@ -241,17 +272,26 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
 -        // SAFETY: RCX points at the caller's aligned, private stack frame.
 -        // Only this field changes. The title publishes it at 0xf5202a.
 -        let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
-+    let vehicle = crate::mods::vehicle_camera(false);
++    let world = world_mount();
++    let vehicle = if world.is_none() { crate::mods::vehicle_camera(false) } else { None };
 +    if vehicle.is_none() {
 +        LAST_DRIVING_SHOT.with(|last| last.set(None));
 +    }
 +    let horizontal = larp_hle::settings::first_person_fov().filter(|_| larp_hle::firstperson::on());
-+    if vehicle.is_none() && horizontal.is_none() {
++    if world.is_none() && vehicle.is_none() && horizontal.is_none() {
 +        return;
 +    }
 +    // SAFETY: RCX points at the caller's aligned, private stack frame. The lens
 +    // lies beyond the 64-byte transform. The title publishes both at 0xf5202a.
 +    let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
++    if let Some(pose) = world {
++        // Native consumers may build camera data outside the primary render
++        // handoffs. Publish the mount to their shared gameplay source too.
++        let frame = unsafe { &mut *(regs.rcx as *mut [[f32; 4]; 4]) };
++        if apply_vehicle(frame, lens, pose, true) {
++            return;
++        }
++    }
 +    if let Some(vehicle) = vehicle && unsafe { driving_shot(base, selection(base)) } {
 +        let frame = unsafe { &mut *(regs.rcx as *mut [[f32; 4]; 4]) };
 +        let stock_position = frame[3];
@@ -272,7 +312,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
          let before = *lens;
          apply(lens, native, horizontal);
          if trace_lens() {
-@@ -193,6 +361,28 @@ fn supported(hash: &str) -> bool {
+@@ -193,6 +400,28 @@ fn supported(hash: &str) -> bool {
      hash.eq_ignore_ascii_case(BUILD)
  }
  
@@ -301,7 +341,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
  /// Called only after the selector hook succeeds, before title startup.
  ///
  /// # Safety
-@@ -201,12 +391,18 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
+@@ -201,12 +430,18 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
      if base == 0 || !supported(hash) {
          return;
      }
@@ -320,7 +360,7 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
          (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
      ];
      for &(rva, expected) in CHECKS {
-@@ -275,6 +471,86 @@ mod tests {
+@@ -275,6 +510,86 @@ mod tests {
          }
      }
  
@@ -407,6 +447,24 @@ index 1f696749331352fcdc6c137e2e15c113ff3f83fc..e254e42ecd3579bff34fe7be0dc41757
      #[test]
      fn requires_a_current_first_person_view_and_matching_child() {
          let mut director = [0usize; 0x918 / 8];
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index a347d433a7406d2eecf3c623476e2c8ca358b829..d326862a3aceaeef7da1d437739212da29aba5e7 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -2836,7 +2836,12 @@ extern "C" fn first_person_selecting() {
+     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
+     if state != 0 {
+         // SAFETY: the live object whose view mode the title's own test reads.
+-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
++        unsafe {
++            larp_hle::firstperson::selecting(
++                (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32,
++                crate::first_person_fov::wheel_camera_active(),
++            );
++        }
+     }
+ }
+ 
 diff --git a/apps/larp/src/mods.rs b/apps/larp/src/mods.rs
 index 78ce9e1bfff17f9872535b414ce043d588d77e76..7ecb2c9e9c990ab937ab5bdb07fb4b3f29e88cd0 100644
 --- a/apps/larp/src/mods.rs
@@ -474,6 +532,124 @@ index 78ce9e1bfff17f9872535b414ce043d588d77e76..7ecb2c9e9c990ab937ab5bdb07fb4b3f
 +            }
 +        }
          Ok(())
+     }
+ }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index af0c54bcbcc08a261a2e74510e4739c35b7f7635..9b19f9fe8c681abf2fd23cbd63bccecf4d0c0fac 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -408,6 +408,7 @@ pub struct Camera {
+ }
+ 
+ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
++static FIXED_VEHICLE_CAMERA: AtomicBool = AtomicBool::new(false);
+ 
+ /// Sets what reads the title's camera on the thread that records its
+ /// upscaler dispatch. Without one no frame is generated.
+@@ -415,6 +416,11 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
+     let _ = CAMERA_SOURCE.set(source);
+ }
+ 
++/// Limits interpolation across cuts while the mod applies a fixed vehicle view.
++pub fn fixed_vehicle_camera(active: bool) {
++    FIXED_VEHICLE_CAMERA.store(active, Relaxed);
++}
++
+ /// Asks each generator whether it is there, and keeps the answers for
+ /// [`offered`]: Streamline, set up when the host device was made, and AMD's
+ /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
+@@ -1153,6 +1159,15 @@ impl View {
+         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
+     }
+ 
++    fn vehicle_camera_cut(&self, next: &View, interval: Duration) -> bool {
++        let travel_sq: f64 = (0..3).map(|i| (self.to_world[3][i] - next.to_world[3][i]).powi(2)).sum();
++        let plausible_travel = 2.0 + 100.0 * interval.as_secs_f64().min(0.08);
++        let heading: f64 = (0..3).map(|i| self.to_world[2][i] * next.to_world[2][i]).sum();
++        travel_sq > plausible_travel * plausible_travel
++            || heading < 0.7
++            || (self.fov - next.fov).abs() > 5.0_f32.to_radians()
++    }
++
+     // On a reset both transforms must use the current camera, even if a
+     // previous present left a view behind (vaststudios #672, e52c97c1).
+     fn set_history(&self, constants: &mut crate::streamline::Constants, earlier: Option<&View>, reset: bool) -> bool {
+@@ -1998,6 +2013,15 @@ pub(crate) fn present(
+         }
+         return aside(p, &NO_CAMERA);
+     };
++    if FIXED_VEHICLE_CAMERA.load(Relaxed)
++        && p.earlier.is_some_and(|previous| previous.vehicle_camera_cut(&view, step))
++    {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Relaxed) {
++            tracing::info!("FSR frame generation: cut fixed vehicle camera history");
++        }
++        return aside(p, &STEPPED_ASIDE);
++    }
+     {
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Relaxed) {
+@@ -3050,6 +3074,10 @@ mod tests {
+             fov: 1.0,
+             aspect: 1.0,
+         };
++        let step = Duration::from_millis(33);
++        assert!(!camera(2.0).vehicle_camera_cut(&camera(5.0), step));
++        assert!(camera(5.0).vehicle_camera_cut(&camera(37.0), step));
++        assert!(camera(5.0).vehicle_camera_cut(&View { fov: 1.15, ..camera(5.0) }, step));
+         let mut constants = crate::streamline::Constants::default();
+         let mut earlier = None;
+         for (x, requested, expected_reset, motion) in [
+diff --git a/crates/larp-hle/src/firstperson.rs b/crates/larp-hle/src/firstperson.rs
+index 38eb47a2c363f0f7bb3b7ea162538e54ad3d2265..2987eec926b06347fdec5e9672d618c71cbbe01f 100644
+--- a/crates/larp-hle/src/firstperson.rs
++++ b/crates/larp-hle/src/firstperson.rs
+@@ -29,16 +29,15 @@ pub fn on() -> bool {
+ }
+ 
+ /// At the entry of the title's camera selector: the view mode at `mode`
+-/// is made first person while the option is on, and the title's own again
+-/// once it is off.
++/// is made first person while the option or a fixed vehicle mount is active.
+ ///
+ /// # Safety
+ /// `mode` is the title's view mode, readable and writable, on the thread
+ /// that selects the camera.
+-pub unsafe fn selecting(mode: *mut u32) {
++pub unsafe fn selecting(mode: *mut u32, mounted: bool) {
+     // SAFETY: the caller's view mode.
+     let now = unsafe { mode.read_unaligned() };
+-    if on() {
++    if on() || mounted {
+         if now != FIRST_PERSON {
+             if !HELD.swap(true, Ordering::Relaxed) {
+                 SAVED.store(now, Ordering::Relaxed);
+@@ -60,17 +59,19 @@ mod tests {
+     fn holds_first_person_and_gives_the_titles_mode_back() {
+         let mut mode = 1u32;
+         // SAFETY: a u32 of the test's own.
+-        let mut select = || unsafe {
+-            selecting(&mut mode);
++        let mut select = |mounted| unsafe {
++            selecting(&mut mode, mounted);
+             mode
+         };
+-        assert_eq!(select(), 1);
++        assert_eq!(select(false), 1);
+         set(true);
+-        assert_eq!(select(), FIRST_PERSON);
++        assert_eq!(select(false), FIRST_PERSON);
+         // Held: a second look does not take 2 for the title's mode.
+-        assert_eq!(select(), FIRST_PERSON);
++        assert_eq!(select(true), FIRST_PERSON);
+         set(false);
+-        assert_eq!(select(), 1);
+-        assert_eq!(select(), 1);
++        assert_eq!(select(true), FIRST_PERSON);
++        assert!(!on());
++        assert_eq!(select(false), 1);
++        assert_eq!(select(false), 1);
      }
  }
 diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs

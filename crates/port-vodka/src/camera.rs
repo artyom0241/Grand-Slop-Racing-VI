@@ -1,6 +1,6 @@
 //! The runtime publishes the current mount; VODKA asks for its pose at camera handoff.
 
-use std::{cell::RefCell, sync::RwLock, time::{Duration, Instant}};
+use std::{sync::{Mutex, RwLock}, time::{Duration, Instant}};
 
 use game_gta6_xbox_1021::{self as game, PlayerVehicle, VehicleKind};
 use wheel_core::{camera::{Mount, View}, settings::Settings};
@@ -17,11 +17,7 @@ struct Sample {
     at: Instant,
 }
 
-thread_local! {
-    static BODY: RefCell<Tracking> = const {
-        RefCell::new(Tracking { last: None, candidate: None, last_driver: None })
-    };
-}
+static BODY: Mutex<Tracking> = Mutex::new(Tracking { last: None, candidate: None, last_driver: None });
 
 #[derive(Default)]
 struct Tracking {
@@ -92,19 +88,16 @@ impl Tracking {
 }
 
 fn vehicle_pose(mount: Option<Mount>) -> Option<[f32; 13]> {
-    BODY.with(|state| {
-        let mut track = state.borrow_mut();
-        let Some(mount) = mount else {
-            *track = Tracking::default();
-            return None;
-        };
-        let seat = game::player_vehicle();
-        let in_play = game::game_in_play();
-        let body = seat
-            .filter(|v| in_play && v.driver && v.kind == VehicleKind::Car)
-            .and_then(game::player::camera_body);
-        track.frame(seat, in_play, body, Instant::now()).map(|body| mount.frame(body))
-    })
+    let mount = mount?;
+    // Publisher and renderer can run on different threads. They must keep
+    // the same last good vehicle transform through a missing sample.
+    let mut track = BODY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seat = game::player_vehicle();
+    let in_play = game::game_in_play();
+    let body = seat
+        .filter(|v| in_play && v.driver && v.kind == VehicleKind::Car)
+        .and_then(game::player::camera_body);
+    track.frame(seat, in_play, body, Instant::now()).map(|body| mount.frame(body))
 }
 
 pub(crate) fn configure(settings: &Settings) {
@@ -115,6 +108,9 @@ pub(crate) fn configure(settings: &Settings) {
     };
     if let Ok(mut active) = MOUNT.write() {
         *active = mount;
+        if mount.is_none() {
+            *BODY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Tracking::default();
+        }
     }
 }
 
