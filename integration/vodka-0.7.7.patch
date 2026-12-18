@@ -1,0 +1,2350 @@
+diff --git a/apps/larp/src/first_person_fov.rs b/apps/larp/src/first_person_fov.rs
+index 1f696749331352fcdc6c137e2e15c113ff3f83fc..2a34f8103b4bb74db7b27021d940abe71d4afa38 100644
+--- a/apps/larp/src/first_person_fov.rs
++++ b/apps/larp/src/first_person_fov.rs
+@@ -1,4 +1,4 @@
+-//! First-person base FOV at the title's final camera handoff, build 1.0.2.1.
++//! First-person FOV and vehicle mounts at the title's final camera handoff, build 1.0.2.1.
+ //!
+ //! References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
+ //! 83a740dc, README (nominal vertical FOV and lens scaling), and
+@@ -7,8 +7,10 @@
+ //! See also larpcity/larp#490 for the horizontal 16:9 convention.
+ 
+ use larp_loader::callhook::{self, Regs};
++use std::cell::Cell;
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::{Duration, Instant};
+ 
+ const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+ const PUBLISH_CALL: usize = 0x00c6_cb20;
+@@ -22,11 +24,17 @@ const GAMEPLAY_VTABLE: usize = 0x065b_6020;
+ const GAMEPLAY: usize = 0x099f_ece8;
+ const DIRECTOR: usize = 0x098c_14e8;
+ const DIRECTORS: usize = 0x098c_14f4;
++const VEHICLE_CINEMATIC: [usize; 2] = [0x098c_1470, 0x098c_1478];
+ const CAMERA: usize = 0x098c_1580;
+ const CAMERA_CLASS: usize = 0x098c_1590;
+ const CAMERAS: usize = 0x098c_15b4;
++const DIRECTOR_GAP: Duration = Duration::from_millis(600);
+ static BASE: AtomicUsize = AtomicUsize::new(0);
+ 
++thread_local! {
++    static LAST_DRIVING_SHOT: Cell<Option<Instant>> = const { Cell::new(None) };
++}
++
+ fn trace_lens() -> bool {
+     static TRACE: OnceLock<bool> = OnceLock::new();
+     *TRACE.get_or_init(|| std::env::var("LARP_TRACE_FOV").as_deref() == Ok("1"))
+@@ -68,6 +76,10 @@ impl Selection {
+             && matches!(self.class, 0x1f13_c983 | 0xa2e9_2989)
+     }
+ 
++    fn driving_shot(self, cinematics: [usize; 2]) -> bool {
++        self.director != 0 && (self.director == self.gameplay || cinematics.contains(&self.director))
++    }
++
+     /// # Safety
+     /// A live gameplay selection with its director and a live or null view.
+     unsafe fn lens(self, base: usize, view: usize) -> Option<f32> {
+@@ -100,10 +112,31 @@ impl Selection {
+     }
+ }
+ 
++fn keep_vehicle_view(last: Option<Instant>, driving: bool, now: Instant) -> bool {
++    driving || last.is_some_and(|t| now.saturating_duration_since(t) < DIRECTOR_GAP)
++}
++
++/// # Safety
++/// The two cinematic director pointers belong to the verified title image.
++unsafe fn driving_shot(base: usize, selected: Selection) -> bool {
++    // Gameplay can contribute multiple child cameras during a transition.
++    // Driving views also replace the built-in cinematic view while seated.
++    let cinematics = VEHICLE_CINEMATIC.map(|rva| unsafe { ((base + rva) as *const usize).read() });
++    let driving = selected.driving_shot(cinematics);
++    let now = Instant::now();
++    LAST_DRIVING_SHOT.with(|last| {
++        let keep = keep_vehicle_view(last.get(), driving, now);
++        if driving {
++            last.set(Some(now));
++        }
++        keep
++    })
++}
++
+ // SAFETY: called synchronously by the camera thread between selection
+ // and publication, with the verified image mapped. The title holds both
+ // winning objects alive here. No object pointer survives this call.
+-unsafe fn gameplay_lens(base: usize) -> Option<f32> {
++unsafe fn selection(base: usize) -> Selection {
+     // SAFETY: the list counts, winners and class have just been committed
+     // by 0xc6c9a7..0xc6caf5. All globals are in this build's mapped data.
+     let selected = unsafe {
+@@ -131,10 +164,10 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+             );
+         }
+     }
+-    if !selected.gameplay_only() {
+-        return None;
+-    }
++    selected
++}
+ 
++unsafe fn gameplay_lens(base: usize, selected: Selection) -> Option<f32> {
+     // SAFETY: same zero-argument accessor as the F7 selector.
+     let view_state =
+         unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(base + VIEW_STATE) };
+@@ -143,6 +176,57 @@ unsafe fn gameplay_lens(base: usize) -> Option<f32> {
+     unsafe { selected.lens(base, view_state()) }
+ }
+ 
++/// Match the title's camera position packing (SET_CAM_COORD, 0x5dad4e8..0x5dad52f).
++/// X and Y are residuals from two signed 32 m sector indices stored in lane W.
++/// The W bits are an integer pair and are never interpreted as a float.
++fn pack_position([x, y, z]: [f32; 3]) -> [f32; 4] {
++    let sx = (x / 32.0).trunc() as i16;
++    let sy = (y / 32.0).trunc() as i16;
++    let sectors = u32::from(sx as u16) | (u32::from(sy as u16) << 16);
++    [x - f32::from(sx) * 32.0, y - f32::from(sy) * 32.0, z, f32::from_bits(sectors)]
++}
++
++/// The title's frame uses 16-byte rows for right, forward, up and position.
++fn apply_vehicle(frame: &mut [[f32; 4]; 4], lens: &mut f32, pose: [f32; 13], world_position: bool) -> bool {
++    let (rotation, position) = pose.split_at(9);
++    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
++    let [x, y, z, fov] = [position[0], position[1], position[2], position[3]];
++    let (right, rest) = rotation.split_at(3);
++    let (forward, up) = rest.split_at(3);
++    if !pose.iter().all(|v| v.is_finite())
++        || !(1.0..=130.0).contains(&fov)
++        || ![right, forward, up].iter().all(|r| (dot(r, r) - 1.0).abs() < 0.05)
++        || [dot(right, forward), dot(right, up), dot(forward, up)].iter().any(|d| d.abs() >= 0.05)
++    {
++        return false;
++    }
++    if world_position {
++        if [x, y, z].iter().any(|v| v.abs() > 100_000.0) {
++            return false;
++        }
++        frame[3] = pack_position([x, y, z]);
++    } else {
++        // V1 had no sector information. Preserve its behaviour for older DLLs.
++        let distance_sq = frame[3][..3].iter().zip([x, y, z]).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
++        if !(0.0..=2025.0).contains(&distance_sq) {
++            return false;
++        }
++        frame[3][..3].copy_from_slice(&[x, y, z]);
++    }
++    for (row, xyz) in frame[..3].iter_mut().zip(rotation.chunks_exact(3)) {
++        row[..3].copy_from_slice(xyz);
++    }
++    *lens = fov;
++    true
++}
++
++fn vehicle_frame_enabled(world_position: bool, legacy_driving_shot: impl FnOnce() -> bool) -> bool {
++    // The world-space provider tracks the actual driver and releases the view
++    // on exit. The selected director can be a temporary chase or impact shot
++    // even while the player is still driving.
++    world_position || legacy_driving_shot()
++}
++
+ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
+     // A different value is a later override or a reused, already adjusted
+     // frame. Never derive a new angle from our previous output.
+@@ -154,12 +238,6 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
+ }
+ 
+ unsafe extern "C" fn before_publish(regs: *mut Regs) {
+-    let Some(horizontal) = larp_hle::settings::first_person_fov() else {
+-        return;
+-    };
+-    if !larp_hle::firstperson::on() {
+-        return;
+-    }
+     let base = BASE.load(Ordering::Acquire);
+     // SAFETY: callhook stores the original return slot at the end of Regs.
+     let regs = unsafe { &*regs };
+@@ -170,11 +248,38 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
+     {
+         return;
+     }
+-    // SAFETY: checked publisher call, during the camera update.
+-    if let Some(native) = unsafe { gameplay_lens(base) } {
+-        // SAFETY: RCX points at the caller's aligned, private stack frame.
+-        // Only this field changes. The title publishes it at 0xf5202a.
+-        let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
++    let vehicle = crate::mods::vehicle_camera();
++    if vehicle.is_none() {
++        LAST_DRIVING_SHOT.with(|last| last.set(None));
++    }
++    let horizontal = larp_hle::settings::first_person_fov().filter(|_| larp_hle::firstperson::on());
++    if vehicle.is_none() && horizontal.is_none() {
++        return;
++    }
++    // SAFETY: RCX points at the caller's aligned, private stack frame. The lens
++    // lies beyond the 64-byte transform. The title publishes both at 0xf5202a.
++    let lens = unsafe { &mut *((regs.rcx as usize + FOV) as *mut f32) };
++    if let Some((vehicle, world_position)) = vehicle
++        && vehicle_frame_enabled(world_position, || unsafe { driving_shot(base, selection(base)) })
++    {
++        let frame = unsafe { &mut *(regs.rcx as *mut [[f32; 4]; 4]) };
++        let stock_position = frame[3];
++        if apply_vehicle(frame, lens, vehicle, world_position) {
++            static ACTIVE_LOGGED: std::sync::Once = std::sync::Once::new();
++            ACTIVE_LOGGED.call_once(|| tracing::info!("Wheel vehicle camera published"));
++            return;
++        }
++        if trace_lens() {
++            static REJECT_LOGGED: std::sync::Once = std::sync::Once::new();
++            REJECT_LOGGED.call_once(|| tracing::info!(?stock_position, ?vehicle, "Wheel vehicle camera declined"));
++        }
++    }
++    if let Some(horizontal) = horizontal
++        // SAFETY: checked publisher call, during the camera update.
++        && let selected = unsafe { selection(base) }
++        && selected.gameplay_only()
++        && let Some(native) = unsafe { gameplay_lens(base, selected) }
++    {
+         let before = *lens;
+         apply(lens, native, horizontal);
+         if trace_lens() {
+@@ -207,6 +312,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
+         (PUBLISH_CALL - 8, &[0x48, 0x8d, 0x8c, 0x24, 0xd0, 1, 0, 0]),
+         (0x00f5_202a, &[0xe8, 0x81, 0xd8, 0x45, 0x04]),
+         (0x053a_fac5, &[0xc5, 0xfa, 0x11, 0x41, 0x50]),
++        (0x053a_f8dd, &[0xc5, 0xf8, 0x28, 0x42, 0x30]),
+         (VIEW_STATE, &[0x48, 0x83, 0xec, 0x28, 0xe8, 0xa7, 0, 0, 0]),
+     ];
+     for &(rva, expected) in CHECKS {
+@@ -275,6 +381,54 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn vehicle_mount_survives_camera_blends_but_releases_scripted_shots() {
++        let blend = Selection { directors: 2, cameras: 2, class: 0, ..GAME };
++        assert!(!blend.gameplay_only());
++        assert!(blend.driving_shot([5, 6]));
++        assert!(Selection { director: 5, ..blend }.driving_shot([5, 6]));
++        assert!(!Selection { director: 8, ..blend }.driving_shot([5, 6]));
++        assert!(!Selection { director: 0, ..blend }.driving_shot([0, 6]));
++        let t = Instant::now();
++        assert!(keep_vehicle_view(Some(t), false, t + Duration::from_millis(33)));
++        assert!(!keep_vehicle_view(Some(t), false, t + DIRECTOR_GAP));
++        assert!(!keep_vehicle_view(None, false, t));
++    }
++
++    #[test]
++    fn world_space_mount_does_not_consult_the_director() {
++        assert!(vehicle_frame_enabled(true, || panic!("stock director is irrelevant")));
++        assert!(!vehicle_frame_enabled(false, || false));
++        assert!(vehicle_frame_enabled(false, || true));
++    }
++
++    #[test]
++    fn vehicle_mount_crosses_signed_sector_edges_independently_of_the_native_camera() {
++        let mut frame = [
++            [1.0, 0.0, 0.0, 7.0],
++            [0.0, 1.0, 0.0, 8.0],
++            [0.0, 0.0, 1.0, 9.0],
++            [0.0, 0.0, 0.0, 0.0],
++        ];
++        let mut lens = 58.0;
++        let mut pose = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 319.875, -319.875, 4.0, 50.0];
++
++        for (xy, local, sectors) in [
++            ([319.875, -319.875], [31.875, -31.875], [9i16, -9]),
++            ([320.125, -320.125], [0.125, -0.125], [10i16, -10]),
++        ] {
++            // A different director's camera is in another sector and may be far away.
++            frame[3] = pack_position([490.0, 82.0, 10.0]);
++            pose[9..11].copy_from_slice(&xy);
++            assert!(apply_vehicle(&mut frame, &mut lens, pose, true));
++            assert_eq!(&frame[3][..3], &[local[0], local[1], 4.0]);
++            let pack = frame[3][3].to_bits();
++            assert_eq!([pack as i16, (pack >> 16) as i16], sectors);
++            assert_eq!(lens, 50.0);
++            assert_eq!([frame[0][3], frame[1][3], frame[2][3]], [7.0, 8.0, 9.0]);
++        }
++    }
++
+     #[test]
+     fn requires_a_current_first_person_view_and_matching_child() {
+         let mut director = [0usize; 0x918 / 8];
+diff --git a/apps/larp/src/mods.rs b/apps/larp/src/mods.rs
+index 78ce9e1bfff17f9872535b414ce043d588d77e76..7784277623a85272e6e32c940d5c4df8153173c8 100644
+--- a/apps/larp/src/mods.rs
++++ b/apps/larp/src/mods.rs
+@@ -20,6 +20,18 @@ use std::path::{Path, PathBuf};
+ /// Plugin hosts that load the `.asi` files beside them themselves.
+ const ASI_HOSTS: &[&str] = &["vicehook.dll"];
+ 
++type VehicleCameraApi = unsafe extern "system" fn(*mut f32, u32) -> u32;
++static VEHICLE_CAMERA: std::sync::OnceLock<(VehicleCameraApi, bool)> = std::sync::OnceLock::new();
++
++/// The second result marks a V2 pose in absolute world coordinates.
++pub fn vehicle_camera() -> Option<([f32; 13], bool)> {
++    let &(callback, world_position) = VEHICLE_CAMERA.get()?;
++    let mut frame = [0.0; 13];
++    // SAFETY: the mod's versioned export writes at most 13 floats, owned by this call.
++    let ready = unsafe { callback(frame.as_mut_ptr(), frame.len() as u32) };
++    (ready == 1).then_some((frame, world_position))
++}
++
+ /// What happened to one mod file in [`load_folders`].
+ #[derive(Debug, PartialEq, Eq)]
+ enum ModEvent {
+@@ -40,6 +52,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
+     unsafe extern "system" {
+         fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+         fn GetLastError() -> u32;
++        fn GetProcAddress(handle: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+     }
+     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+     // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
+@@ -48,6 +61,34 @@ fn load_library(path: &Path) -> Result<(), u32> {
+         // SAFETY: plain query of this thread's last error.
+         Err(unsafe { GetLastError() })
+     } else {
++        if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("gta6_wheel.dll")) {
++            // SAFETY: the mod is already loaded and kept for the process lifetime. The export name
++            // identifies the version of the wheel settings ABI used by the F10 overlay.
++            let export = unsafe { GetProcAddress(handle, c"gta6_wheel_settings_v1".as_ptr().cast()) };
++            if !export.is_null() {
++                // SAFETY: a non-null address returned for the versioned entry point on this module.
++                let callback = unsafe {
++                    std::mem::transmute::<*mut std::ffi::c_void, larp_hle::settings::WheelOverlayApi>(export)
++                };
++                larp_hle::settings::register_wheel_overlay(callback);
++                tracing::info!("mods: registered Wheel settings tab in F10");
++            }
++            // SAFETY: the module is loaded for the process lifetime. Both
++            // exports have the same signature, with distinct coordinate conventions.
++            let world = unsafe { GetProcAddress(handle, c"gta6_wheel_camera_v2".as_ptr().cast()) };
++            let camera = if world.is_null() {
++                unsafe { GetProcAddress(handle, c"gta6_wheel_camera_v1".as_ptr().cast()) }
++            } else {
++                world
++            };
++            if !camera.is_null() {
++                // SAFETY: this named export uses the versioned camera ABI.
++                let callback = unsafe { std::mem::transmute::<*mut std::ffi::c_void, VehicleCameraApi>(camera) };
++                if VEHICLE_CAMERA.set((callback, !world.is_null())).is_ok() {
++                    tracing::info!("mods: registered Wheel vehicle cameras");
++                }
++            }
++        }
+         Ok(())
+     }
+ }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 276f768bddf3aae11ac4b097fa5245998998818c..fac8efa5d277830069c4143767ebe619221ebde7 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -28,6 +28,7 @@
+ 
+ mod file;
+ mod menu;
++pub use menu::{WheelOverlayApi, register_wheel_overlay};
+ 
+ use std::path::{Path, PathBuf};
+ use std::sync::Mutex;
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 299c39972518908d28966238bb2a3c023da6c335..5534d449ff874b0d18a189149f29f63371c8b739 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -6,6 +6,9 @@
+ //! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
+ 
+ mod fov;
++mod wheel;
++
++pub use wheel::{WheelOverlayApi, register_wheel_overlay};
+ 
+ use std::time::{Duration, Instant};
+ 
+@@ -64,8 +67,13 @@ const PICTURE_PAGE: usize = 0;
+ const HDR_FX_PAGE: usize = 1;
+ const UNTESTED_PAGE: usize = 2;
+ const CONTROLS_PAGE: usize = 3;
+-const PAGE_COUNT: usize = 4;
+-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
++const WHEEL_PAGE: usize = 4;
++const PAGE_COUNT: usize = 5;
++const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Wheel"];
++
++fn page_count() -> usize {
++    if wheel::available() { PAGE_COUNT } else { WHEEL_PAGE }
++}
+ 
+ const AIM_SENS_STEPS: &[f32] = &[
+     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
+@@ -174,6 +182,7 @@ pub(super) struct Menu {
+     /// The advisor's generation the `Limiter:` row was drawn at
+     /// (`larp_gpu::overlay::advisor::generation`).
+     limiter_seen: u64,
++    wheel_seen: u32,
+ }
+ 
+ /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
+@@ -289,6 +298,9 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         } else {
+             s.menu.open = true;
+             s.menu.swallow = None;
++            if s.menu.page == WHEEL_PAGE {
++                wheel::enter();
++            }
+             show(s);
+         }
+         return true;
+@@ -388,7 +400,10 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         if s.menu.open {
+             show(s);
+         }
+-    } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
++    } else if fov::mouse(s)
++        || s.menu.limiter_seen != advisor::generation()
++        || (s.menu.page == WHEEL_PAGE && s.menu.wheel_seen != wheel::generation())
++    {
+         // The `Limiter:` row follows the advisor's samples (twice a
+         // second at most, only when its text changed).
+         show(s);
+@@ -401,6 +416,9 @@ fn close(s: &mut State) {
+ }
+ 
+ fn close_with(s: &mut State, sources: u32) {
++    if s.menu.page == WHEEL_PAGE {
++        wheel::leave();
++    }
+     fov::cancel(s);
+     s.menu.slider = None;
+     mnk::set_capturing_rebind(false);
+@@ -416,6 +434,19 @@ fn close_with(s: &mut State, sources: u32) {
+     overlay::hide();
+ }
+ 
++fn switch_page(s: &mut State, previous: bool) {
++    let count = page_count();
++    let old = s.menu.page;
++    let next = (old + if previous { count - 1 } else { 1 }) % count;
++    if old == WHEEL_PAGE {
++        wheel::leave();
++    }
++    s.menu.page = next;
++    if next == WHEEL_PAGE {
++        wheel::enter();
++    }
++}
++
+ fn control_choice_count(row: ControlRow) -> usize {
+     match row {
+         ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
+@@ -624,9 +655,9 @@ fn act_on_controls(s: &mut State, act: u32) {
+     } else if act & DOWN != 0 {
+         s.menu.cursor[CONTROLS_PAGE] = (at + 1) % list.len();
+     } else if act & (LEFT | PREV_PAGE) != 0 {
+-        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
++        switch_page(s, true);
+     } else if act & (RIGHT | NEXT_PAGE) != 0 {
+-        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
++        switch_page(s, false);
+     } else if act & CONFIRM != 0 {
+         if let ControlRow::PadSetting(o) = row {
+             s.menu.edit = Some(index(s.opts[o].wanted));
+@@ -669,6 +700,19 @@ fn act_on_controls(s: &mut State, act: u32) {
+ 
+ fn act_on(s: &mut State, act: u32) {
+     let page = s.menu.page;
++    if page == WHEEL_PAGE {
++        let root = wheel::snapshot().is_none_or(|frame| frame.root);
++        if act & PREV_PAGE != 0 || (root && act & LEFT != 0) {
++            switch_page(s, true);
++        } else if act & NEXT_PAGE != 0 || (root && act & RIGHT != 0) {
++            switch_page(s, false);
++        } else if root && act & BACK != 0 {
++            close(s);
++        } else {
++            wheel::input(act);
++        }
++        return;
++    }
+     if page == CONTROLS_PAGE {
+         act_on_controls(s, act);
+         return;
+@@ -686,9 +730,9 @@ fn act_on(s: &mut State, act: u32) {
+     } else if act & DOWN != 0 {
+         s.menu.cursor[page] = (at + 1) % list.len();
+     } else if act & (LEFT | PREV_PAGE) != 0 {
+-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
++        switch_page(s, true);
+     } else if act & (RIGHT | NEXT_PAGE) != 0 {
+-        s.menu.page = (page + 1) % PAGE_COUNT;
++        switch_page(s, false);
+     } else if act & CONFIRM != 0 {
+         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+             Some(var) => {
+@@ -804,8 +848,9 @@ fn when_text(when: When) -> (&'static str, Tone) {
+ fn title_bar(page: usize) -> Row {
+     let mut title = vec![span(1, "Settings", Tone::Heading)];
+     // Reserve two bracket columns per tab and one space after each.
+-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
+-    for (i, name) in PAGE_NAMES.iter().enumerate() {
++    let names = &PAGE_NAMES[..page_count()];
++    let mut column = COLUMNS - names.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
++    for (i, name) in names.iter().enumerate() {
+         let tone = if i == page { Tone::Value } else { Tone::Dim };
+         let text = if i == page {
+             format!("[{name}]")
+@@ -1032,6 +1077,11 @@ fn show(s: &mut State) {
+     let page = s.menu.page;
+     s.menu.limiter_seen = advisor::generation();
+     let mut previous = s.menu.slider.take();
++    if page == WHEEL_PAGE {
++        s.menu.wheel_seen = wheel::generation();
++        wheel::show();
++        return;
++    }
+     if page == CONTROLS_PAGE {
+         show_controls(s);
+         return;
+diff --git a/crates/larp-hle/src/settings/menu/wheel.rs b/crates/larp-hle/src/settings/menu/wheel.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..061ff64b7934862ac467463a1f16380a1ff88618
+--- /dev/null
++++ b/crates/larp-hle/src/settings/menu/wheel.rs
+@@ -0,0 +1,123 @@
++//! Bridge to the wheel mod that the native mod loader has already loaded.
++//! The mod owns settings, DirectInput and capture. VODKA supplies navigation and draws its snapshot.
++
++use std::sync::OnceLock;
++
++use larp_gpu::overlay::{self, Band, Panel, Tone};
++
++use super::{COLUMNS, LABEL_AT, VALUE_AT, VISIBLE, WHEEL_PAGE, limiter_row, row, rule, span, title_bar, wrap};
++
++/// Version 1 of gta6_wheel_settings_v1. The mod remains loaded for the whole process.
++pub type WheelOverlayApi = unsafe extern "system" fn(command: u32, value: u32, output: *mut u8, capacity: u32) -> u32;
++static API: OnceLock<WheelOverlayApi> = OnceLock::new();
++
++pub fn register_wheel_overlay(api: WheelOverlayApi) {
++    let _ = API.set(api);
++}
++
++pub(super) fn available() -> bool {
++    API.get().is_some()
++}
++
++fn signal(command: u32, value: u32) -> u32 {
++    let Some(api) = API.get() else { return 0 };
++    // SAFETY: command 1–4 never writes output. The registered entry point stays loaded.
++    unsafe { api(command, value, std::ptr::null_mut(), 0) }
++}
++
++pub(super) fn enter() { signal(1, 0); }
++pub(super) fn leave() { signal(2, 0); }
++pub(super) fn input(pressed: u32) { signal(3, pressed & 0x3f); }
++pub(super) fn generation() -> u32 { signal(4, 0) }
++
++#[derive(Default)]
++pub(super) struct Snapshot {
++    selected: usize,
++    pub root: bool,
++    heading: String,
++    footer: String,
++    entries: Vec<(String, String, String)>,
++}
++
++fn decode(text: &str) -> Option<Snapshot> {
++    let mut lines = text.lines();
++    let (selected, root) = lines.next()?.split_once('\t')?;
++    let selected = selected.parse::<usize>().ok()?;
++    let root = match root { "1" => true, "0" => false, _ => return None };
++    let heading = lines.next()?.into();
++    let footer = lines.next()?.into();
++    let entries = lines.filter_map(|line| {
++        let mut fields = line.splitn(3, '\t');
++        Some((fields.next()?.into(), fields.next()?.into(), fields.next()?.into()))
++    }).collect();
++    Some(Snapshot { selected, root, heading, footer, entries })
++}
++
++pub(super) fn snapshot() -> Option<Snapshot> {
++    let api = API.get()?;
++    let mut buffer = [0_u8; 24 * 1024];
++    // SAFETY: command 0 copies at most capacity bytes of the snapshot to this writable buffer.
++    let length = unsafe { api(0, 0, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
++    let text = std::str::from_utf8(buffer.get(..length)?).ok()?;
++    decode(text)
++}
++
++pub(super) fn show() {
++    let mut rows = vec![title_bar(WHEEL_PAGE), limiter_row()];
++    if let Some(snapshot) = snapshot() {
++        let entries = &snapshot.entries;
++        let selected = snapshot.selected.min(entries.len().saturating_sub(1));
++        let top = selected.saturating_sub(VISIBLE / 2).min(entries.len().saturating_sub(VISIBLE));
++        rows.push(row(Band::Plain, vec![span(1, clip(&snapshot.heading, COLUMNS - 2), Tone::Heading)]));
++        rows.push(rule());
++        for slot in 0..VISIBLE {
++            let index = top + slot;
++            let is_selected = index == selected;
++            let spans = entries.get(index).map_or_else(Vec::new, |(label, value, _)| {
++                vec![
++                    span(LABEL_AT, clip(label, VALUE_AT - LABEL_AT - 1), if is_selected { Tone::Heading } else { Tone::Text }),
++                    span(VALUE_AT, clip(value, COLUMNS - VALUE_AT - 1), Tone::Value),
++                ]
++            });
++            rows.push(row(if is_selected && !spans.is_empty() { Band::Selected } else { Band::Plain }, spans));
++        }
++        rows.push(rule());
++        let hint = entries.get(selected).map_or("", |e| e.2.as_str());
++        let width = (COLUMNS - 2) as usize;
++        for line in wrap(hint, width).into_iter().take(2) {
++            rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
++        }
++        for line in wrap(&snapshot.footer, width).into_iter().take(2) {
++            rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
++        }
++    } else {
++        rows.push(row(Band::Plain, vec![span(1, "Loading wheel settings...", Tone::Dim)]));
++    }
++    rows.push(row(Band::Plain, vec![span(1, "PgUp/PgDn change tab   Esc back   F10 hide", Tone::Dim)]));
++    overlay::show(Panel { columns: COLUMNS, rows });
++}
++
++fn clip(text: &str, columns: u16) -> String {
++    if text.chars().count() <= usize::from(columns) {
++        return text.into();
++    }
++    let mut head: String = text.chars().take(usize::from(columns.saturating_sub(3))).collect();
++    head.push_str("...");
++    head
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn accepts_snapshot_and_keeps_selection_and_hints() {
++        let panel = decode("1\t0\nForce feedback\nArrows adjust\nRack torque\ton\tPhysics\nStrength\t25 %\tGain").unwrap();
++        assert_eq!(panel.selected, 1);
++        assert!(!panel.root);
++        assert_eq!(panel.entries[1].1, "25 %");
++        assert_eq!(panel.entries[1].2, "Gain");
++        assert!(decode("unfinished").is_none());
++        assert!(decode("0\tbad\nWheel\nFooter").is_none());
++    }
++}
+diff --git a/launcher/src-tauri/Cargo.lock b/launcher/src-tauri/Cargo.lock
+index 40f91e46601a7e8b840747dd789a6f9d98850b1f..37b3ed60029cffb7227d77527ffcc665d25f94c9 100644
+--- a/launcher/src-tauri/Cargo.lock
++++ b/launcher/src-tauri/Cargo.lock
+@@ -2019,6 +2019,7 @@ dependencies = [
+  "tauri-plugin-dialog",
+  "tauri-plugin-single-instance",
+  "tempfile",
++ "wheel-core",
+  "windows 0.61.3",
+  "zip",
+ ]
+@@ -4644,6 +4645,13 @@ dependencies = [
+  "windows-version",
+ ]
+ 
++[[package]]
++name = "wheel-core"
++version = "0.8.4"
++dependencies = [
++ "windows 0.61.3",
++]
++
+ [[package]]
+ name = "windows"
+ version = "0.61.3"
+diff --git a/launcher/src-tauri/Cargo.toml b/launcher/src-tauri/Cargo.toml
+index 03f56f0f47c32fab5b7cf9b0d31da5a9857880e9..8c2cfea179978327821e640485bc9681874eee92 100644
+--- a/launcher/src-tauri/Cargo.toml
++++ b/launcher/src-tauri/Cargo.toml
+@@ -27,4 +27,5 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
+ rustix = { version = "1", features = ["process", "fs"] }
+ 
+ [target.'cfg(windows)'.dependencies]
++wheel-core = { path = "../../../GTA VI Wheel RSF/crates/wheel-core" }
+ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Wdk_Graphics_Direct3D"] }
+diff --git a/launcher/src-tauri/src/main.rs b/launcher/src-tauri/src/main.rs
+index ba7343f2e4e6ceb9d5b32d7b92eb917fd91765b3..b2fe1aa2e8ac4c97c5c1405f417f63b2fcf922c6 100644
+--- a/launcher/src-tauri/src/main.rs
++++ b/launcher/src-tauri/src/main.rs
+@@ -44,6 +44,7 @@ struct Launcher {
+     settings_io: Arc<Mutex<bool>>,
+     session: Arc<Mutex<quick_play::Session>>,
+     runner: process::Runner,
++    wheel_capture: mods::WheelCapture,
+ }
+ 
+ impl Launcher {
+@@ -55,6 +56,7 @@ impl Launcher {
+             settings_io: Arc::default(),
+             session: Arc::default(),
+             runner: process::Runner::default(),
++            wheel_capture: mods::WheelCapture::default(),
+         }
+     }
+ }
+@@ -611,6 +613,55 @@ fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled
+     change_mod(&state, || mods::set_enabled(&config, &path, enabled))
+ }
+ 
++#[tauri::command]
++fn load_wheel_settings(config: Config, path: PathBuf) -> Reply<mods::WheelSettings> {
++    reply(mods::load_wheel_settings(&config, &path))
++}
++
++#[tauri::command]
++fn save_wheel_settings(
++    state: State<'_, Launcher>,
++    config: Config,
++    path: PathBuf,
++    original: String,
++    edits: Values,
++) -> Reply<mods::WheelSettings> {
++    change_mod(&state, || mods::save_wheel_settings(&config, &path, &original, &edits))
++}
++
++#[tauri::command]
++fn start_wheel_capture(
++    window: tauri::WebviewWindow,
++    state: State<'_, Launcher>,
++    config: Config,
++    path: PathBuf,
++    target: String,
++    edits: Values,
++) -> Reply<u32> {
++    #[cfg(windows)]
++    {
++        let runner = state.runner.clone();
++        change_mod(&state, || {
++            state.wheel_capture.start(&window, &config, &path, &target, &edits, move || !runner.busy())
++        })
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = (window, state, config, path, target, edits);
++        Err("Automatic wheel binding is available on Windows.".into())
++    }
++}
++
++#[tauri::command]
++fn poll_wheel_capture(state: State<'_, Launcher>, token: u32) -> mods::CaptureReport {
++    state.wheel_capture.poll(token)
++}
++
++#[tauri::command]
++fn cancel_wheel_capture(state: State<'_, Launcher>, token: u32) {
++    state.wheel_capture.cancel(token)
++}
++
+ #[tauri::command]
+ fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
+     change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+@@ -757,6 +808,11 @@ fn main() {
+             list_mods,
+             check_mods_dir,
+             toggle_mod,
++            load_wheel_settings,
++            save_wheel_settings,
++            start_wheel_capture,
++            poll_wheel_capture,
++            cancel_wheel_capture,
+             open_mods_folder,
+             toggle_vise,
+             toggle_vise_item,
+diff --git a/launcher/src-tauri/src/mods.rs b/launcher/src-tauri/src/mods.rs
+index 06c169591ec703143d19d5334e7159886c1f0ccd..cca8486aa6c27fa48876a5a9e46edb7aa5c93f22 100644
+--- a/launcher/src-tauri/src/mods.rs
++++ b/launcher/src-tauri/src/mods.rs
+@@ -14,6 +14,11 @@ use sha2::{Digest, Sha256};
+ 
+ use crate::config::Config;
+ 
++mod wheel_settings;
++pub use wheel_settings::{WheelSettings, load_wheel_settings, save_wheel_settings};
++mod wheel_capture;
++pub use wheel_capture::{CaptureReport, WheelCapture};
++
+ #[derive(Debug, Serialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct ModList {
+@@ -45,6 +50,7 @@ pub struct ModEntry {
+     pub conflict: bool,
+     pub shadowed: bool,
+     pub via_vice_hook: bool,
++    pub wheel_settings: bool,
+ }
+ 
+ #[derive(Debug, Serialize)]
+@@ -436,6 +442,7 @@ fn native_mods(folders: &[ModFolder], warnings: &mut Vec<String>) -> Vec<ModEntr
+         for item in items {
+             let kind = native_kind(&item.name).expect("native scan filters file extensions");
+             let shadowed = item.enabled && !seen.insert(item.name.to_ascii_lowercase());
++            let wheel_settings = wheel_settings::supports(&item);
+             mods.push(ModEntry {
+                 name: item.name,
+                 path: item.path,
+@@ -446,6 +453,7 @@ fn native_mods(folders: &[ModFolder], warnings: &mut Vec<String>) -> Vec<ModEntr
+                 conflict: item.conflict,
+                 shadowed,
+                 via_vice_hook: host && kind == "asi" && item.enabled && !shadowed,
++                wheel_settings,
+             });
+         }
+     }
+@@ -784,16 +792,20 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
+     })
+ }
+ 
+-pub fn set_enabled(config: &Config, path: &Path, enabled: bool) -> Result<PathBuf> {
++fn managed_native_mod(config: &Config, path: &Path) -> Result<ViseItem> {
+     let folders = native_folders(config, extra_dir(config), &mut Vec::new());
+     let folder = folders
+         .iter()
+         .find(|f| Some(f.path.as_path()) == path.parent())
+         .context("Not in a managed mods folder")?;
+-    let item = scan(&folder.path, None)?
++    scan(&folder.path, None)?
+         .into_iter()
+         .find(|i| i.path == path)
+-        .context("Mod no longer listed. Refresh and try again.")?;
++        .context("Mod no longer listed. Refresh and try again.")
++}
++
++pub fn set_enabled(config: &Config, path: &Path, enabled: bool) -> Result<PathBuf> {
++    let item = managed_native_mod(config, path)?;
+     ensure!(
+         !item.conflict,
+         "Multiple copies of this mod exist in the same folder"
+@@ -803,9 +815,9 @@ pub fn set_enabled(config: &Config, path: &Path, enabled: bool) -> Result<PathBu
+         "Mod state changed. Refresh and try again."
+     );
+     let target = if enabled {
+-        folder.path.join(item.name)
++        item.path.with_file_name(item.name)
+     } else {
+-        folder.path.join(format!("{}.disabled", item.name))
++        item.path.with_file_name(format!("{}.disabled", item.name))
+     };
+     move_file(&item.path, &target)?;
+     Ok(target)
+@@ -893,6 +905,93 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn wheel_settings_use_only_the_current_managed_wheel_entry() -> Result<()> {
++        let fixture = Fixture::new();
++        let mods_dir = fixture.root.join("mods");
++        fs::create_dir(&mods_dir)?;
++        let wheel = mods_dir.join("gta6_wheel.dll");
++        fs::write(&wheel, [])?;
++        let unrelated = mods_dir.join("other.dll");
++        fs::write(&unrelated, [])?;
++        let outside = fixture.config.paths.game_dir.join("gta6_wheel.dll");
++        fs::write(&outside, [])?;
++        let initial = load_wheel_settings(&fixture.config, &wheel)?;
++        assert!(initial.text.is_empty());
++        assert_eq!(initial.values["ffb_gain"], "100");
++        assert_eq!(initial.values["shifter"], "0,0,0,0,0,0,0");
++        assert!(list(&fixture.config).mods.iter().find(|m| m.path == wheel).unwrap().wheel_settings);
++        assert!(load_wheel_settings(&fixture.config, &outside).is_err());
++        assert!(load_wheel_settings(&fixture.config, &unrelated).is_err());
++        let parked = set_enabled(&fixture.config, &wheel, false)?;
++        assert!(load_wheel_settings(&fixture.config, &wheel).is_err());
++        assert!(list(&fixture.config).mods.iter().find(|m| m.path == parked).unwrap().wheel_settings);
++        let saved = save_wheel_settings(&fixture.config, &parked, &initial.text, &crate::settings::Values::from([
++            ("ffb_gain".into(), "25".into()),
++        ]))?;
++        assert_eq!(saved.text, "ffb_gain = 25\n");
++        assert_eq!(load_wheel_settings(&fixture.config, &parked)?.values["ffb_gain"], "25");
++        fs::write(&wheel, [])?;
++        assert!(load_wheel_settings(&fixture.config, &parked).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn wheel_settings_preserve_duplicates_and_refuse_invalid_or_concurrent_edits() -> Result<()> {
++        let fixture = Fixture::new();
++        let mods_dir = fixture.root.join("mods");
++        fs::create_dir(&mods_dir)?;
++        let wheel = mods_dir.join("gta6_wheel.dll");
++        let ini = mods_dir.join("gta6_wheel.ini");
++        fs::write(&wheel, [])?;
++        fs::write(&ini, b"\xef\xbb\xbf# Profile\r\n[ffb]\r\nFFB_gain = 40\r\n ffb_gain= 25\nffb_gain = bad\r\nother = \xe9\r\nunknown = kept")?;
++        let initial = load_wheel_settings(&fixture.config, &wheel)?;
++        assert_eq!(initial.values["ffb_gain"], "25", "last valid value, same as the mod");
++        for (key, value) in [("ffb_gain", "120"), ("road_feel", "NaN"), ("shifter", "1,2"), ("steer", "Q"), ("device", "\nffb = 0"), ("not_editable", "x")] {
++            let edits = crate::settings::Values::from([(key.into(), value.into())]);
++            assert!(save_wheel_settings(&fixture.config, &wheel, &initial.text, &edits).is_err(), "{key}");
++        }
++        let edits = crate::settings::Values::from([("ffb_gain".into(), "35".into()), ("ffb".into(), "on".into())]);
++        let saved = save_wheel_settings(&fixture.config, &wheel, &initial.text, &edits)?;
++        assert_eq!(saved.values["ffb"], "1");
++        assert_eq!(saved.values["ffb_gain"], "35");
++        assert_eq!(fs::read(&ini)?, b"\xef\xbb\xbf# Profile\r\n[ffb]\r\nFFB_gain = 40\r\n ffb_gain= 25\nffb_gain = 35\r\nother = \xe9\r\nunknown = kept\r\nffb = 1\r\n");
++        assert!(save_wheel_settings(&fixture.config, &wheel, &initial.text, &edits).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn wheel_settings_read_legacy_buttons_as_unassigned_and_save_only_supported_buttons() -> Result<()> {
++        let fixture = Fixture::new();
++        let mods_dir = fixture.root.join("mods");
++        fs::create_dir(&mods_dir)?;
++        let wheel = mods_dir.join("gta6_wheel.dll");
++        let ini = mods_dir.join("gta6_wheel.ini");
++        fs::write(&wheel, [])?;
++        let original = "handbrake_button = 5\nhandbrake_button = 129\npaddle_up = 255\npaddle_down = 128\nshifter = 129,1,2,128,255,0,3\n";
++        fs::write(&ini, original)?;
++        let loaded = load_wheel_settings(&fixture.config, &wheel)?;
++        assert_eq!(loaded.values["handbrake_button"], "0");
++        assert_eq!(loaded.values["paddle_up"], "0");
++        assert_eq!(loaded.values["paddle_down"], "128");
++        assert_eq!(loaded.values["shifter"], "0,1,2,128,0,0,3");
++        for (key, value) in [("handbrake_button", "129"), ("paddle_up", "255"), ("paddle_down", "129"), ("shifter", "0,1,2,128,129,0,3")] {
++            let edits = crate::settings::Values::from([(key.into(), value.into())]);
++            assert!(save_wheel_settings(&fixture.config, &wheel, &loaded.text, &edits).is_err(), "{key}");
++        }
++        let edits = crate::settings::Values::from([("rack_ffb".into(), "1".into())]);
++        let saved = save_wheel_settings(&fixture.config, &wheel, &loaded.text, &edits)?;
++        assert_eq!(saved.text, format!("{original}rack_ffb = 1\n"));
++        let edits = crate::settings::Values::from([
++            ("handbrake_button".into(), "128".into()),
++            ("shifter".into(), "0,1,2,128,0,0,3".into()),
++        ]);
++        let saved = save_wheel_settings(&fixture.config, &wheel, &saved.text, &edits)?;
++        assert_eq!(saved.values["handbrake_button"], "128");
++        assert_eq!(saved.values["shifter"], "0,1,2,128,0,0,3");
++        Ok(())
++    }
++
+     #[test]
+     fn selecting_the_title_as_runner_cannot_create_its_mods_folder() -> Result<()> {
+         let mut f = Fixture::new();
+diff --git a/launcher/src-tauri/src/mods/wheel_capture.rs b/launcher/src-tauri/src/mods/wheel_capture.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2671486fc3dbf08a870ec36c19616739c6255496
+--- /dev/null
++++ b/launcher/src-tauri/src/mods/wheel_capture.rs
+@@ -0,0 +1,193 @@
++use std::sync::{Arc, Mutex};
++
++use serde::Serialize;
++
++use crate::settings::Values;
++
++#[derive(Clone, Debug, Serialize)]
++#[serde(tag = "status", rename_all = "lowercase")]
++pub enum CaptureReport {
++    Waiting { devices: Vec<String> },
++    Bound { device: String, edits: Values },
++    Timeout,
++    Cancelled,
++}
++
++#[derive(Default)]
++struct State {
++    next: u32,
++    current: Option<(u32, CaptureReport)>,
++}
++
++#[derive(Clone, Default)]
++pub struct WheelCapture(Arc<Mutex<State>>);
++
++impl WheelCapture {
++    pub fn poll(&self, token: u32) -> CaptureReport {
++        let state = self.0.lock().unwrap();
++        match &state.current {
++            Some((current, report)) if *current == token => report.clone(),
++            _ => CaptureReport::Cancelled,
++        }
++    }
++
++    pub fn cancel(&self, token: u32) {
++        self.update(token, CaptureReport::Cancelled);
++    }
++
++    #[cfg(any(windows, test))]
++    fn begin(&self) -> u32 {
++        let mut state = self.0.lock().unwrap();
++        state.next = state.next.wrapping_add(1).max(1);
++        let token = state.next;
++        state.current = Some((token, CaptureReport::Waiting { devices: Vec::new() }));
++        token
++    }
++
++    #[cfg(any(windows, test))]
++    fn waiting(&self, token: u32) -> bool {
++        let state = self.0.lock().unwrap();
++        matches!(&state.current, Some((current, CaptureReport::Waiting { .. })) if *current == token)
++    }
++
++    fn update(&self, token: u32, new: CaptureReport) {
++        let mut state = self.0.lock().unwrap();
++        if let Some((current, report @ CaptureReport::Waiting { .. })) = state.current.as_mut()
++            && *current == token
++        {
++            *report = new;
++        }
++    }
++}
++
++#[cfg(windows)]
++mod desktop {
++    use std::{
++        path::Path,
++        thread,
++        time::{Duration, Instant},
++    };
++
++    use anyhow::{Context, Result, ensure};
++    use wheel_core::{
++        bind::{Capture, Target, assign_desktop},
++        dinput::{HWND, Scanner},
++    };
++    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
++
++    use super::{CaptureReport, Values, WheelCapture};
++    use crate::{config::Config, mods::wheel_settings::capture_settings};
++
++    fn target(name: &str) -> Option<Target> {
++        Some(match name {
++            "steer" => Target::Steer,
++            "gas" => Target::Gas,
++            "brake" => Target::Brake,
++            "clutch" => Target::Clutch,
++            "handbrake" => Target::Handbrake,
++            "handbrake_button" => Target::HandbrakeButton,
++            "paddle_up" => Target::PaddleUp,
++            "paddle_down" => Target::PaddleDown,
++            "gear_0" => Target::Gear(0),
++            "gear_1" => Target::Gear(1),
++            "gear_2" => Target::Gear(2),
++            "gear_3" => Target::Gear(3),
++            "gear_4" => Target::Gear(4),
++            "gear_5" => Target::Gear(5),
++            "gear_6" => Target::Gear(6),
++            _ => return None,
++        })
++    }
++
++    fn foreground(hwnd: HWND) -> bool {
++        // SAFETY: This query takes no pointers and the stored handle is only compared.
++        !hwnd.0.is_null() && unsafe { GetForegroundWindow() } == hwnd
++    }
++
++    impl WheelCapture {
++        pub fn start(
++            &self,
++            window: &tauri::WebviewWindow,
++            config: &Config,
++            path: &Path,
++            name: &str,
++            edits: &Values,
++            can_capture: impl Fn() -> bool + Send + 'static,
++        ) -> Result<u32> {
++            ensure!(window.label() == "main", "Wheel capture must start from the main window.");
++            let target = target(name).context("Unknown wheel control")?;
++            let hwnd = HWND(window.hwnd()?.0);
++            ensure!(foreground(hwnd) && can_capture(), "Wheel capture requires the active launcher window.");
++            let settings = capture_settings(config, path, edits)?;
++            // Store the native value so no UI object or DirectInput interface crosses threads.
++            let hwnd = hwnd.0 as usize;
++            let token = self.begin();
++            let captures = self.clone();
++            let worker = thread::Builder::new().name("wheel-capture".into()).spawn(move || {
++                let hwnd = HWND(hwnd as _);
++                let start = Instant::now();
++                let mut capture = Capture::desktop(target, 0);
++                let mut scanner = Scanner::new();
++                let mut seen = Vec::new();
++                while captures.waiting(token) {
++                    if !foreground(hwnd) || !can_capture() {
++                        captures.cancel(token);
++                        break;
++                    }
++                    let now = start.elapsed().as_millis() as u64;
++                    if capture.timed_out(now) {
++                        captures.update(token, CaptureReport::Timeout);
++                        break;
++                    }
++                    let sources = scanner.poll_foreground(&settings, hwnd);
++                    let mut devices: Vec<_> = sources.iter().map(|source| source.dev.name.clone()).collect();
++                    devices.sort();
++                    devices.dedup();
++                    if devices != seen {
++                        seen = devices;
++                        captures.update(token, CaptureReport::Waiting { devices: seen.clone() });
++                    }
++                    if let Some(found) = capture.update(&sources, &settings, now) {
++                        let edits: Values = assign_desktop(target, &found, &sources, &settings)
++                            .into_iter()
++                            .map(|(key, value)| (key.to_string(), value))
++                            .collect();
++                        if !edits.is_empty() {
++                            if foreground(hwnd) && can_capture() {
++                                captures.update(token, CaptureReport::Bound { device: found.dev.name, edits });
++                            } else {
++                                captures.cancel(token);
++                            }
++                            break;
++                        }
++                    }
++                    thread::sleep(Duration::from_millis(12));
++                }
++            });
++            if let Err(error) = worker {
++                self.cancel(token);
++                return Err(error).context("Starting wheel capture");
++            }
++            Ok(token)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn replaced_or_cancelled_capture_cannot_publish_late_results() {
++        let service = WheelCapture::default();
++        let first = service.begin();
++        assert!(service.waiting(first));
++        let second = service.begin();
++        service.update(first, CaptureReport::Timeout);
++        assert!(matches!(service.poll(first), CaptureReport::Cancelled));
++        assert!(service.waiting(second));
++        service.cancel(second);
++        service.update(second, CaptureReport::Bound { device: "test".into(), edits: Values::new() });
++        assert!(matches!(service.poll(second), CaptureReport::Cancelled));
++    }
++}
+diff --git a/launcher/src-tauri/src/mods/wheel_settings.rs b/launcher/src-tauri/src/mods/wheel_settings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef67310ac99498e68dba901b45dca198b3e526ba
+--- /dev/null
++++ b/launcher/src-tauri/src/mods/wheel_settings.rs
+@@ -0,0 +1,306 @@
++use std::path::{Path, PathBuf};
++
++use anyhow::{Context, Result, ensure};
++use serde::Serialize;
++
++use super::{ViseItem, managed_native_mod, read_optional};
++use crate::{
++    config::Config,
++    settings::{self, Values},
++};
++
++const FILE: &str = "gta6_wheel.ini";
++const LIMIT: u64 = 256 * 1024;
++const CHANGED: &str = "Wheel settings changed on disk. Reopen the settings and try again.";
++
++#[derive(Serialize)]
++pub struct WheelSettings {
++    pub text: String,
++    pub values: Values,
++}
++
++#[derive(Clone, Copy)]
++enum Kind {
++    Flag,
++    Text,
++    Integer(u32),
++    Button,
++    Decimal(f32, f32),
++    Axis,
++    Choice(&'static [&'static str]),
++    Gears,
++}
++
++use Kind::*;
++
++const PERCENT: Kind = Integer(100);
++const AXES: &[&str] = &[
++    "X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1", "None",
++];
++
++// The GTA VI wheel mod reads global keys, including those displayed under an
++// INI section. Its defaults are used when a corresponding key is absent.
++const FIELDS: &[(&str, &str, Kind)] = &[
++    ("ffb", "1", Flag),
++    ("rack_ffb", "0", Flag),
++    ("ffb_gain", "100", PERCENT),
++    (
++        "feel_preset",
++        "off",
++        Choice(&[
++            "off", "sport", "drift", "city", "muscle", "supercar", "rally", "suv",
++        ]),
++    ),
++    ("tyre_feel", "60", PERCENT),
++    ("road_feel", "1", Decimal(0.0, 2.0)),
++    ("spring", "30", PERCENT),
++    ("damper", "15", PERCENT),
++    ("ffb_invert", "0", Flag),
++    ("soft_clip", "1", Flag),
++    ("ffb_guard", "1", Flag),
++    ("ffb_fade_in", "1", Flag),
++    ("device", "", Text),
++    ("wheel_range_deg", "900", Decimal(90.0, 2520.0)),
++    ("steer", "X", Axis),
++    ("steer_direct", "1", Flag),
++    ("center_deadband_deg", "0.5", Decimal(0.0, 5.0)),
++    ("pedals_device", "", Text),
++    ("gas", "Y", Axis),
++    ("brake", "Rz", Axis),
++    ("clutch", "Slider0", Axis),
++    ("pedal_deadzone", "0.03", Decimal(0.0, 0.3)),
++    ("clutch_threshold", "0.6", Decimal(0.1, 0.95)),
++    ("handbrake_device", "", Text),
++    ("handbrake", "None", Axis),
++    ("handbrake_threshold", "0.5", Decimal(0.1, 0.95)),
++    ("handbrake_button", "0", Button),
++    (
++        "default_mode",
++        "hpattern",
++        Choice(&["automatic", "sequential", "hpattern"]),
++    ),
++    ("require_clutch", "0", Flag),
++    ("paddles_device", "", Text),
++    ("paddle_up", "0", Button),
++    ("paddle_down", "0", Button),
++    ("shifter_device", "", Text),
++    ("shifter", "0,0,0,0,0,0,0", Gears),
++];
++
++impl Kind {
++    fn normalize(self, input: &str, reading: bool) -> Option<String> {
++        if input.contains(['\r', '\n', '\0']) {
++            return None;
++        }
++        let value = input.trim();
++        let choice = |options: &[&str], name: &str| {
++            options
++                .iter()
++                .find(|option| option.eq_ignore_ascii_case(name))
++                .map(|option| (*option).to_owned())
++        };
++        let button = |number: &str| {
++            let number = number.trim().parse::<u8>().ok()?;
++            // The old INI parser accepts any u8, but only 128 button bits can be read.
++            if number <= 128 {
++                Some(number)
++            } else {
++                reading.then_some(0)
++            }
++        };
++        match self {
++            Flag => match value.to_ascii_lowercase().as_str() {
++                "1" | "true" | "yes" | "on" => Some("1".into()),
++                "0" | "false" | "no" | "off" => Some("0".into()),
++                _ => None,
++            },
++            Text => Some(value.to_owned()),
++            Integer(max) => value
++                .parse::<u32>()
++                .ok()
++                .filter(|v| *v <= max)
++                .map(|v| v.to_string()),
++            Button => button(value).map(|number| number.to_string()),
++            Decimal(min, max) => value
++                .parse::<f32>()
++                .ok()
++                .filter(|v| (min..=max).contains(v))
++                .map(|v| v.to_string()),
++            Axis => {
++                let (axis, suffix) = value
++                    .strip_suffix('-')
++                    .map_or((value, ""), |axis| (axis.trim(), "-"));
++                choice(AXES, axis).map(|mut axis| {
++                    axis.push_str(suffix);
++                    axis
++                })
++            }
++            Choice(options) => choice(options, value),
++            Gears => {
++                let buttons: Vec<u8> = value.split(',').map(button).collect::<Option<_>>()?;
++                (buttons.len() == 7).then(|| {
++                    buttons
++                        .into_iter()
++                        .map(|button| button.to_string())
++                        .collect::<Vec<_>>()
++                        .join(",")
++                })
++            }
++        }
++    }
++}
++
++fn field(key: &str) -> Option<(&'static str, Kind)> {
++    FIELDS
++        .iter()
++        .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
++        .map(|(name, _, kind)| (*name, *kind))
++}
++
++fn entry(line: &str) -> Option<(&str, &str)> {
++    let line = line.trim().trim_start_matches('\u{feff}');
++    if line.starts_with([';', '#']) || (line.starts_with('[') && line.ends_with(']')) {
++        return None;
++    }
++    let (key, value) = line.split_once('=')?;
++    Some((key.trim(), value.trim()))
++}
++
++fn payload(bytes: &[u8]) -> WheelSettings {
++    // Match the mod's lossy UTF-8 read. Rewrites use the original bytes below.
++    let text = String::from_utf8_lossy(bytes).into_owned();
++    let mut values: Values = FIELDS
++        .iter()
++        .map(|(name, default, _)| ((*name).into(), (*default).into()))
++        .collect();
++    for (key, value) in text.lines().filter_map(entry) {
++        if let Some((key, kind)) = field(key)
++            && let Some(value) = kind.normalize(value, true)
++        {
++            values.insert(key.into(), value);
++        }
++    }
++    WheelSettings { text, values }
++}
++
++fn rewrite(mut bytes: Vec<u8>, edits: &Values) -> Result<Vec<u8>> {
++    for (key, value) in edits {
++        let (key, kind) = field(key).with_context(|| format!("Unknown wheel setting {key}"))?;
++        let value = kind
++            .normalize(value, false)
++            .with_context(|| format!("Invalid value for {key}"))?;
++        let mut offset = 0;
++        let mut last = None;
++        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
++            if entry(&String::from_utf8_lossy(line))
++                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
++            {
++                // Retain spelling, indentation, spacing, BOM and each line's own terminator.
++                let eq = line.iter().position(|b| *b == b'=').unwrap();
++                let body = line
++                    .strip_suffix(b"\r\n")
++                    .or_else(|| line.strip_suffix(b"\n"))
++                    .unwrap_or(line);
++                let old_value = &body[eq + 1..];
++                let start = eq + 1 + old_value.len() - old_value.trim_ascii_start().len();
++                let end = start.max(body.trim_ascii_end().len());
++                last = Some((
++                    offset + start..offset + end,
++                    start == eq + 1 && old_value.is_empty(),
++                ));
++            }
++            offset += line.len();
++        }
++        if let Some((range, needs_space)) = last {
++            let prefix = if needs_space && !value.is_empty() {
++                " "
++            } else {
++                ""
++            };
++            bytes.splice(range, prefix.bytes().chain(value.bytes()));
++        } else {
++            let newline: &[u8] = if bytes.windows(2).any(|w| w == b"\r\n") {
++                b"\r\n"
++            } else {
++                b"\n"
++            };
++            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
++                bytes.extend_from_slice(newline);
++            }
++            bytes.extend_from_slice(format!("{key} = {value}").trim_end().as_bytes());
++            bytes.extend_from_slice(newline);
++        }
++    }
++    ensure!(bytes.len() as u64 <= LIMIT, "Wheel settings are too large");
++    Ok(bytes)
++}
++
++pub(super) fn supports(item: &ViseItem) -> bool {
++    !item.conflict && item.name.eq_ignore_ascii_case("gta6_wheel.dll")
++}
++
++fn ini_path(config: &Config, path: &Path) -> Result<PathBuf> {
++    let item = managed_native_mod(config, path)?;
++    ensure!(
++        supports(&item),
++        "This mod does not have editable wheel settings."
++    );
++    Ok(item.path.with_file_name(FILE))
++}
++
++pub fn load_wheel_settings(config: &Config, path: &Path) -> Result<WheelSettings> {
++    let path = ini_path(config, path)?;
++    Ok(payload(&read_optional(&path, LIMIT)?.unwrap_or_default()))
++}
++
++#[cfg(windows)]
++pub(super) fn capture_settings(
++    config: &Config,
++    path: &Path,
++    edits: &Values,
++) -> Result<wheel_core::settings::Settings> {
++    let mut values = load_wheel_settings(config, path)?.values;
++    for (key, value) in edits {
++        let (key, kind) = field(key).with_context(|| format!("Unknown wheel setting {key}"))?;
++        let value = kind.normalize(value, false).with_context(|| format!("Invalid value for {key}"))?;
++        values.insert(key.to_owned(), value);
++    }
++    let mut settings = wheel_core::settings::Settings::default();
++    for (key, value) in values {
++        settings.set(&key, &value).map_err(anyhow::Error::msg)?;
++    }
++    Ok(settings)
++}
++
++pub fn save_wheel_settings(
++    config: &Config,
++    path: &Path,
++    original: &str,
++    edits: &Values,
++) -> Result<WheelSettings> {
++    let ini = ini_path(config, path)?;
++    let before = read_optional(&ini, LIMIT)?;
++    ensure!(
++        String::from_utf8_lossy(before.as_deref().unwrap_or_default()) == original,
++        CHANGED
++    );
++    let bytes = rewrite(before.clone().unwrap_or_default(), edits)?;
++    if before.as_ref() != Some(&bytes) {
++        let staged = settings::stage_write(&ini, &bytes)?;
++        if before.is_some() {
++            settings::persist_staged(staged, &ini, || {
++                ensure!(
++                    ini_path(config, path)? == ini && read_optional(&ini, LIMIT)? == before,
++                    CHANGED
++                );
++                Ok(())
++            })?;
++        } else {
++            ensure!(ini_path(config, path)? == ini, CHANGED);
++            staged
++                .persist_noclobber(&ini)
++                .with_context(|| format!("Creating {}. {CHANGED}", ini.display()))?;
++        }
++    }
++    Ok(payload(&bytes))
++}
+diff --git a/launcher/src/locales/ru.ts b/launcher/src/locales/ru.ts
+index 6364f3d38a63b8699f510cf019ab6e27b5ec2c29..d4b9c13b9fe0b82eebf8f6919d2ead6674ca4f2b 100644
+--- a/launcher/src/locales/ru.ts
++++ b/launcher/src/locales/ru.ts
+@@ -1,5 +1,79 @@
+ // English keys are also the fallback strings used by the launcher.
+ export default {
++  "Assign": "Назначить",
++  "Assign {0}": "Назначить «{0}»",
++  "Release the controls and keep the wheel still.": "Отпустите педали и рычаги, удерживайте руль неподвижно.",
++  "Cancel assignment": "Отменить назначение",
++  "Detected devices: {0}": "Обнаруженные устройства — {0}",
++  "No DirectInput devices detected.": "Устройства DirectInput пока не обнаружены.",
++  "Assigned from {0}. Save to apply.": "Назначено с устройства «{0}». Нажмите «Сохранить», чтобы применить.",
++  "No input detected. Try assigning the control again.": "Сигнал не получен. Повторите назначение.",
++  "Assignment cancelled.": "Назначение отменено.",
++  "Turn the wheel to the right.": "Поверните руль вправо.",
++  "Press the accelerator pedal.": "Нажмите педаль газа.",
++  "Press the brake pedal.": "Нажмите педаль тормоза.",
++  "Press the clutch pedal.": "Нажмите педаль сцепления.",
++  "Pull the handbrake or press its button.": "Потяните ручник или нажмите его кнопку.",
++  "Press the handbrake button.": "Нажмите кнопку ручника.",
++  "Press the upshift button or move the sequential shifter up.": "Нажмите кнопку повышения передачи или сдвиньте рычаг в сторону повышения.",
++  "Press the downshift button or move the sequential shifter down.": "Нажмите кнопку понижения передачи или сдвиньте рычаг в сторону понижения.",
++  "Move the shifter from neutral into the selected gear.": "Переведите рычаг из нейтрали в выбранную передачу.",
++  "Wheel settings": "Настройки руля",
++  "Force feedback": "Обратная связь",
++  "Enable force feedback": "Включить обратную связь",
++  "Rack torque": "Момент на рулевой рейке",
++  "Overall force strength (%)": "Общая сила отдачи (%)",
++  "Driving feel": "Стиль отдачи",
++  "Rally": "Ралли",
++  "Sport": "Спорт",
++  "Drift": "Дрифт",
++  "City": "Город",
++  "Muscle car": "Маслкар",
++  "Supercar": "Суперкар",
++  "SUV": "Внедорожник",
++  "Tyre force (%)": "Вклад шин (%)",
++  "Road feel": "Отклик от дороги",
++  "Centring spring (%)": "Возврат в центр (%)",
++  "Damping (%)": "Демпфирование (%)",
++  "Invert force feedback": "Инвертировать отдачу",
++  "Soft clipping": "Мягкое ограничение пиков",
++  "Runaway protection": "Защита от раскачки руля",
++  "Fade in force feedback": "Плавное включение отдачи",
++  "Steering wheel": "Рулевое управление",
++  "Wheel device": "Рулевое устройство",
++  "Wheel rotation (°)": "Диапазон поворота руля (°)",
++  "Steering axis": "Ось руля",
++  "Direct steering": "Прямое рулевое управление",
++  "Centre dead zone (°)": "Мёртвая зона по центру (°)",
++  "Pedals and handbrake": "Педали и ручник",
++  "Pedal device": "Устройство педалей",
++  "Throttle axis": "Ось газа",
++  "Brake axis": "Ось тормоза",
++  "Clutch axis": "Ось сцепления",
++  "Pedal dead zone": "Мёртвая зона педалей",
++  "Clutch threshold": "Порог сцепления",
++  "Handbrake device": "Устройство ручника",
++  "Handbrake axis": "Ось ручника",
++  "Handbrake threshold": "Порог ручника",
++  "Handbrake button": "Кнопка ручника",
++  "Gearbox": "Коробка передач",
++  "Shifting mode": "Режим переключения",
++  "Sequential": "Последовательный",
++  "H-pattern": "H-образная схема",
++  "Require clutch for H-pattern": "Требовать сцепление в H-схеме",
++  "Sequential shifter device": "Устройство секвентального шифтера",
++  "Upshift button": "Повышение передачи",
++  "Downshift button": "Понижение передачи",
++  "H-pattern shifter device": "Устройство H-шифтера",
++  "H-pattern buttons": "Кнопки H-шифтера",
++  "Mod presets, axes and button assignments are saved in gta6_wheel.ini.": "Профиль, оси и назначения кнопок сохраняются в gta6_wheel.ini.",
++  "Wheel settings categories": "Разделы настроек руля",
++  "Device name or VID_xxxx&PID_xxxx": "Имя устройства или VID_xxxx&PID_xxxx",
++  "Gear {0}": "Передача {0}",
++  "Reverse": "Задний ход",
++  "Buttons: 1–128. Use 0 to leave one unassigned.": "Кнопки с 1 по 128. Значение 0 оставляет передачу без назначения.",
++  "Loading wheel settings…": "Загрузка настроек руля…",
++  "Save": "Сохранить",
+   "Settings profile": "Профиль настроек",
+   "Manage profiles": "Управление профилями",
+   "Choose the settings to use next time you play.": "Выберите настройки для следующего запуска игры.",
+diff --git a/launcher/src/mods.css b/launcher/src/mods.css
+index 51027cc9234fc4070804576f50d41689901ee17e..4880882523e53c6d2e8a5ec7f3861571a5815254 100644
+--- a/launcher/src/mods.css
++++ b/launcher/src/mods.css
+@@ -32,7 +32,82 @@
+ .mod-warning { padding: 10px 12px; border-inline-start: 3px solid var(--warn); }
+ .mod-warning summary { cursor: pointer; }
+ .mod-buttons { flex-wrap: wrap; }
++.mod-row-with-settings { cursor: default; }
++.mod-row-label { flex: 1; min-width: 0; overflow-wrap: anywhere; cursor: pointer; }
++.mod-row:has(input:disabled) .mod-row-label { cursor: default; }
++.mod-row-actions { flex-wrap: nowrap; }
++.mod-settings-gear { color: var(--fg-muted); }
++
++.wheel-settings.version-picker {
++  width: min(650px, calc(100vw - 48px));
++  max-height: calc(100vh - 48px);
++  box-sizing: border-box;
++}
++.wheel-settings-tabs {
++  width: 100%;
++  margin-bottom: 12px;
++  flex-wrap: wrap;
++}
++.wheel-settings-tabs button { flex: 1 1 auto; white-space: normal; }
++.wheel-settings-tabs button[aria-selected="true"] { color: var(--fg); background: var(--surface-hover); }
++.wheel-settings-panels {
++  max-height: min(46vh, 385px);
++  padding-inline-end: 8px;
++  overflow-y: auto;
++  scrollbar-gutter: stable;
++}
++.wheel-settings-field {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr) minmax(75px, 48%);
++  align-items: center;
++  gap: 10px;
++  padding: 8px 0;
++  min-height: 34px;
++  border-bottom: 1px solid var(--line);
++}
++.wheel-settings-field > :last-child { justify-self: end; }
++.wheel-settings-field input:not([type="checkbox"]),
++.wheel-settings-field select,
++.wheel-settings-gears input {
++  width: 100%;
++  min-width: 0;
++  box-sizing: border-box;
++}
++.wheel-settings-field input[type="number"] { max-width: 100px; }
++.wheel-settings-binding {
++  display: flex;
++  justify-content: flex-end;
++  align-items: center;
++  min-width: 0;
++  gap: 6px;
++  width: 100%;
++}
++.wheel-settings-binding > .wheel-settings-assign { flex: 0 0 auto; }
++.wheel-settings-assign.is-active { color: var(--accent); }
++.wheel-settings-capture {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  gap: 12px;
++  padding: 10px;
++  margin-top: 10px;
++  background: var(--well);
++  border-radius: var(--r);
++}
++.wheel-settings-capture > div { min-width: 0; overflow-wrap: anywhere; }
++.wheel-settings-capture small { display: block; color: var(--fg-muted); margin-top: 4px; }
++.wheel-settings-capture .btn { flex: 0 0 auto; }
++.wheel-settings-gears { border: 0; margin: 12px 0 0; padding: 0; min-width: 0; }
++.wheel-settings-gears legend { padding: 0; margin-bottom: 8px; }
++.wheel-settings-gear-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
++.wheel-settings-gear-grid label,
++.wheel-settings-gears small { display: block; color: var(--fg-muted); font-size: 12px; margin-bottom: 4px; }
++.wheel-settings-gear-cell .wheel-settings-assign { margin-top: 4px; width: 100%; min-width: 0; padding-inline: 5px; }
++.wheel-settings-gears small { margin-top: 6px; }
++.wheel-settings .wheel-settings-error { color: var(--danger); overflow-wrap: anywhere; }
++
+ @media (max-width: 580px) {
+   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
+   .mod-row, .mod-folder { padding-inline: 6px; }
++  .wheel-settings-gear-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+ }
+diff --git a/launcher/src/mods.ts b/launcher/src/mods.ts
+index 7ac4f4e24fe2158b38ee2cd34d8601f806f6dc69..17c168f4383615f8f6c6f4fc360f4dfadc7b1ad6 100644
+--- a/launcher/src/mods.ts
++++ b/launcher/src/mods.ts
+@@ -3,7 +3,9 @@ import { t } from './i18n'
+ import { esc, renderSwitch } from './ui'
+ 
+ type ModFile = { name: string; enabled: boolean; conflict: boolean }
+-type NativeMod = ModFile & { path: string; folder: string; shadowed: boolean; viaViceHook: boolean }
++type NativeMod = ModFile & { path: string; folder: string; shadowed: boolean; viaViceHook: boolean; wheelSettings: boolean }
++export const wheelSettingsTitle = 'Wheel settings'
++const gear = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M10 3h4l.6 2.7 2 .9 2.4-1.4 2.8 2.8-1.4 2.4.9 2L24 13v4l-2.7.6-.9 2 1.4 2.4-2.8 2.8-2.4-1.4-2 .9L14 27h-4l-.6-2.7-2-.9L5 24.8l-2.8-2.8 1.4-2.4-.9-2L0 17v-4l2.7-.6.9-2L2.2 8 5 5.2l2.4 1.4 2-.9L10 3Z" transform="translate(2.4 0) scale(.8)"/><circle cx="12" cy="12" r="3"/></svg>`
+ type Vise = {
+   enabled: boolean; canToggle: boolean; pluginsDir: string; scriptsDir: string
+   watch: boolean; plugins: ModFile[]; scripts: ModFile[]
+@@ -32,10 +34,23 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff:
+       <button class="btn sm" data-action="mods-open" data-folder="${kind}" id="mods-open-${kind}">${icons.folder}${esc(t('Open folder'))}</button>
+     </div>`
+   }
+-  function row(label: string, change: ModChange, checked: boolean, note = '', locked = false) {
++  function row(label: string, change: ModChange, checked: boolean, note = '', locked = false, wheelSettings = false) {
+     const key = encodeURIComponent(JSON.stringify(change))
+-    return `<label class="mod-row"><span><bdi>${esc(label)}</bdi>${note ? `<small>${esc(note)}</small>` : ''}</span>
+-      ${renderSwitch('mod', key, label, checked, busy || locked)}</label>`
++    const caption = `<bdi>${esc(label)}</bdi>${note ? `<small>${esc(note)}</small>` : ''}`
++    const toggle = renderSwitch('mod', key, label, checked, busy || locked)
++    if (wheelSettings && change.kind === 'file' && !locked) {
++      const settings = esc(t(wheelSettingsTitle))
++      return `<div class="mod-row mod-row-with-settings">
++        <label class="mod-row-label" for="mod-${key}">${caption}</label>
++        <div class="mod-buttons mod-row-actions">
++          <button type="button" class="btn sm icon-only mod-settings-gear" id="mod-settings-${key}"
++            data-action="mods-wheel-settings" data-mod-path="${esc(change.path)}" title="${settings}"
++            aria-label="${settings}" aria-haspopup="dialog"${busy ? ' disabled' : ''}>${gear}</button>
++          ${toggle}
++        </div>
++      </div>`
++    }
++    return `<label class="mod-row"><span>${caption}</span>${toggle}</label>`
+   }
+   const disabled = nativeOff || list.noMods
+   const paused = t('Inactive')
+@@ -46,7 +61,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff:
+     const files = list.mods.filter(file => file.folder === dir.path)
+     return folder(kind, dir.path, title) + files.map(file => {
+       const note = file.conflict ? conflict : file.shadowed ? t('Duplicate name') : disabled ? paused : file.viaViceHook ? 'ViceHook' : ''
+-      return row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict)
++      return row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict, file.wheelSettings)
+     }).join('')
+   }).join('')
+   const vise = list.vise
+diff --git a/launcher/src/pages/mods.ts b/launcher/src/pages/mods.ts
+index 4ccc9426d4354f03a93a2a9b524a8d121ee671e1..662625c19d625d41f0e542745d63dfea7b27b7c3 100644
+--- a/launcher/src/pages/mods.ts
++++ b/launcher/src/pages/mods.ts
+@@ -1,9 +1,12 @@
+-import { setNotice } from '../feedback'
++import { flashSaved, setNotice } from '../feedback'
++import { t } from '../i18n'
+ import { renderMods, type ModChange, type ModList } from '../mods'
+ import { saveConfig } from '../persistence'
+ import { el, isBusyProcess } from '../render'
+ import { state } from '../state'
+ import { type Page, views } from '../views'
++import { type WheelCaptureResult } from '../wheel-capture'
++import { openWheelSettings, type WheelSettingsSnapshot } from '../wheel-settings'
+ import { invoke } from '@tauri-apps/api/core'
+ import { open } from '@tauri-apps/plugin-dialog'
+ 
+@@ -88,6 +91,23 @@ async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promi
+     case 'mods-open':
+       await invoke('open_mods_folder', { config: state.config, kind: triggerBtn?.dataset.folder })
+       break
++    case 'mods-wheel-settings': {
++      const path = triggerBtn?.dataset.modPath
++      if (!triggerBtn || !path || modsLocked() || !state.mods?.mods.some(mod => mod.path === path && mod.wheelSettings && !mod.conflict)) return
++      const config = structuredClone(state.config)
++      await openWheelSettings(triggerBtn, {
++        load: () => invoke<WheelSettingsSnapshot>('load_wheel_settings', { config, path }),
++        save: (original, edits) => invoke('save_wheel_settings', { config, path, original, edits }),
++        locked: modsLocked,
++        saved: () => flashSaved(t('Settings saved')),
++        capture: {
++          start: (target, edits) => invoke<number>('start_wheel_capture', { config, path, target, edits }),
++          poll: token => invoke<WheelCaptureResult>('poll_wheel_capture', { token }),
++          cancel: token => invoke<void>('cancel_wheel_capture', { token }),
++        },
++      })
++      break
++    }
+     case 'mods-clear':
+     case 'mods-browse':
+       await changeMods(() => chooseModFolder(name === 'mods-clear'))
+diff --git a/launcher/src/shell.ts b/launcher/src/shell.ts
+index be2f5a447c903fd6fe47f4f2e09f807a827af594..e490ac724bb2be583e3969abfcaabcf290a2a5dc 100644
+--- a/launcher/src/shell.ts
++++ b/launcher/src/shell.ts
+@@ -455,6 +455,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
+   switch (name) {
+     case 'mods-refresh':
+     case 'mods-open':
++    case 'mods-wheel-settings':
+     case 'mods-clear':
+     case 'mods-browse':
+       await runModAction(name, triggerBtn)
+diff --git a/launcher/src/wheel-capture.ts b/launcher/src/wheel-capture.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..21d0a832de90ca26fb52fec42fc1507b61599c3f
+--- /dev/null
++++ b/launcher/src/wheel-capture.ts
+@@ -0,0 +1,83 @@
++export type WheelCaptureTarget =
++  | 'steer' | 'gas' | 'brake' | 'clutch' | 'handbrake' | 'handbrake_button' | 'paddle_up' | 'paddle_down'
++  | `gear_${0 | 1 | 2 | 3 | 4 | 5 | 6}`
++
++export type WheelCaptureResult =
++  | { status: 'waiting'; devices?: string[] }
++  | { status: 'bound'; device: string; edits: Record<string, string> }
++  | { status: 'timeout' | 'cancelled' }
++
++export type WheelCaptureSource = {
++  start: (target: WheelCaptureTarget, edits: Record<string, string>) => Promise<number>
++  poll: (token: number) => Promise<WheelCaptureResult>
++  cancel: (token: number) => Promise<void>
++}
++
++type Notice = { status: 'starting' } | { status: 'error'; error: unknown } | WheelCaptureResult
++type Session = { target: WheelCaptureTarget; token?: number }
++const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
++
++export function createWheelCapture(
++  source: WheelCaptureSource,
++  notify: (target: WheelCaptureTarget, notice: Notice) => void,
++  wait = delay,
++) {
++  let active: Session | undefined
++  let transition = Promise.resolve()
++
++  async function stop(session?: Session): Promise<void> {
++    if (session?.token === undefined) return
++    try { await source.cancel(session.token) }
++    catch { /* The native worker may already have finished. */ }
++  }
++
++  async function monitor(session: Session, token: number): Promise<void> {
++    try {
++      // While DirectInput learns the resting positions, keep the release prompt visible.
++      await wait(550)
++      while (active === session) {
++        const result = await source.poll(token)
++        if (active !== session) return
++        if (result.status !== 'waiting') active = undefined
++        notify(session.target, result)
++        if (result.status !== 'waiting') return
++        await wait(100)
++      }
++    } catch (error) {
++      if (active !== session) return
++      active = undefined
++      transition = transition.then(() => stop(session))
++      notify(session.target, { status: 'error', error })
++    }
++  }
++
++  function start(target: WheelCaptureTarget, edits: Record<string, string>): void {
++    const previous = active
++    const session: Session = { target }
++    active = session
++    notify(target, { status: 'starting' })
++    // Preserve click order even when the user cancels or chooses another control before a start reply.
++    transition = transition.then(async () => {
++      await stop(previous)
++      if (active !== session) return
++      try {
++        session.token = await source.start(target, edits)
++        if (active === session) void monitor(session, session.token)
++      } catch (error) {
++        if (active !== session) return
++        active = undefined
++        notify(target, { status: 'error', error })
++      }
++    })
++  }
++
++  function cancel(): void {
++    if (!active) return
++    const session = active
++    active = undefined
++    transition = transition.then(() => stop(session))
++    notify(session.target, { status: 'cancelled' })
++  }
++
++  return { start, cancel, active: () => active !== undefined }
++}
+diff --git a/launcher/src/wheel-settings.ts b/launcher/src/wheel-settings.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8aaabe456d2a2b2d787db4be4fba4d348eb36a7
+--- /dev/null
++++ b/launcher/src/wheel-settings.ts
+@@ -0,0 +1,400 @@
++import { icons } from './controls'
++import { t } from './i18n'
++import { wheelSettingsTitle } from './mods'
++import { esc } from './ui'
++import { createWheelCapture, type WheelCaptureSource, type WheelCaptureTarget } from './wheel-capture'
++
++export type WheelSettingsSnapshot = { text: string; values: Record<string, string> }
++
++type WheelSettingsSource = {
++  load: () => Promise<WheelSettingsSnapshot>
++  save: (original: string, edits: Record<string, string>) => Promise<unknown>
++  locked: () => boolean
++  saved: () => void
++  capture: WheelCaptureSource
++}
++
++type Choice = readonly [value: string, name: string]
++type Field = readonly [
++  key: string,
++  name: string,
++  control: 'switch' | 'device' | 'gears' | readonly [min: number, max: number, step: number | 'any'] | { choices: readonly Choice[] },
++]
++type Section = { id: string; name: string; fields: readonly Field[] }
++
++const axes = ['X', 'Y', 'Z', 'Rx', 'Ry', 'Rz', 'Slider0', 'Slider1']
++const axis: { choices: Choice[] } = {
++  choices: [
++    ['None', 'Off'],
++    ...axes.flatMap(value => [[value, value], [`${value}-`, `${value} −`]] as Choice[]),
++  ],
++}
++const sections: readonly Section[] = [
++  { id: 'ffb', name: 'Force feedback', fields: [
++    ['ffb', 'Enable force feedback', 'switch'],
++    ['rack_ffb', 'Rack torque', 'switch'],
++    ['ffb_gain', 'Overall force strength (%)', [0, 100, 1]],
++    ['feel_preset', 'Driving feel', { choices: [
++      ['off', 'Off'], ['rally', 'Rally'], ['sport', 'Sport'], ['drift', 'Drift'],
++      ['city', 'City'], ['muscle', 'Muscle car'], ['supercar', 'Supercar'], ['suv', 'SUV'],
++    ] }],
++    ['tyre_feel', 'Tyre force (%)', [0, 100, 1]],
++    ['road_feel', 'Road feel', [0, 2, 'any']],
++    ['spring', 'Centring spring (%)', [0, 100, 1]],
++    ['damper', 'Damping (%)', [0, 100, 1]],
++    ['ffb_invert', 'Invert force feedback', 'switch'],
++    ['soft_clip', 'Soft clipping', 'switch'],
++    ['ffb_guard', 'Runaway protection', 'switch'],
++    ['ffb_fade_in', 'Fade in force feedback', 'switch'],
++  ] },
++  { id: 'wheel', name: 'Steering wheel', fields: [
++    ['device', 'Wheel device', 'device'],
++    ['wheel_range_deg', 'Wheel rotation (°)', [90, 2520, 'any']],
++    ['steer', 'Steering axis', axis],
++    ['steer_direct', 'Direct steering', 'switch'],
++    ['center_deadband_deg', 'Centre dead zone (°)', [0, 5, 'any']],
++  ] },
++  { id: 'pedals', name: 'Pedals and handbrake', fields: [
++    ['pedals_device', 'Pedal device', 'device'],
++    ['gas', 'Throttle axis', axis],
++    ['brake', 'Brake axis', axis],
++    ['clutch', 'Clutch axis', axis],
++    ['pedal_deadzone', 'Pedal dead zone', [0, 0.3, 'any']],
++    ['clutch_threshold', 'Clutch threshold', [0.1, 0.95, 'any']],
++    ['handbrake_device', 'Handbrake device', 'device'],
++    ['handbrake', 'Handbrake axis', axis],
++    ['handbrake_threshold', 'Handbrake threshold', [0.1, 0.95, 'any']],
++    ['handbrake_button', 'Handbrake button', [0, 128, 1]],
++  ] },
++  { id: 'gearbox', name: 'Gearbox', fields: [
++    ['default_mode', 'Shifting mode', { choices: [
++      ['automatic', 'Automatic'], ['sequential', 'Sequential'], ['hpattern', 'H-pattern'],
++    ] }],
++    ['require_clutch', 'Require clutch for H-pattern', 'switch'],
++    ['paddles_device', 'Sequential shifter device', 'device'],
++    ['paddle_up', 'Upshift button', [0, 128, 1]],
++    ['paddle_down', 'Downshift button', [0, 128, 1]],
++    ['shifter_device', 'H-pattern shifter device', 'device'],
++    ['shifter', 'H-pattern buttons', 'gears'],
++  ] },
++]
++
++const copy = {
++  path: 'Mod presets, axes and button assignments are saved in gta6_wheel.ini.',
++  categories: 'Wheel settings categories',
++  device: 'Device name or VID_xxxx&PID_xxxx',
++  gear: 'Gear {0}',
++  reverse: 'Reverse',
++  unassigned: 'Buttons: 1–128. Use 0 to leave one unassigned.',
++  loading: 'Loading wheel settings…',
++  save: 'Save',
++  busy: 'Stop the current operation before changing mods.',
++  assign: 'Assign',
++  assignControl: 'Assign {0}',
++  prepareCapture: 'Release the controls and keep the wheel still.',
++  cancelCapture: 'Cancel assignment',
++  detectedDevices: 'Detected devices: {0}',
++  noDevices: 'No DirectInput devices detected.',
++  captured: 'Assigned from {0}. Save to apply.',
++  captureTimeout: 'No input detected. Try assigning the control again.',
++  captureCancelled: 'Assignment cancelled.',
++}
++
++const capturePrompts = {
++  steer: 'Turn the wheel to the right.',
++  gas: 'Press the accelerator pedal.',
++  brake: 'Press the brake pedal.',
++  clutch: 'Press the clutch pedal.',
++  handbrake: 'Pull the handbrake or press its button.',
++  handbrake_button: 'Press the handbrake button.',
++  paddle_up: 'Press the upshift button or move the sequential shifter up.',
++  paddle_down: 'Press the downshift button or move the sequential shifter down.',
++}
++type ControlTarget = keyof typeof capturePrompts
++const gearCapturePrompt = 'Move the shifter from neutral into the selected gear.'
++
++function captureButton(target: WheelCaptureTarget, label: string): string {
++  return `<button type="button" class="btn sm wheel-settings-assign" data-wheel-capture="${target}"
++    data-control-name="${esc(label)}" aria-label="${esc(t(copy.assignControl, label))}">${esc(t(copy.assign))}</button>`
++}
++
++function isRange(control: Field[2]): control is readonly [number, number, number | 'any'] {
++  return Array.isArray(control)
++}
++
++function renderField([key, name, control]: Field, value: string): string {
++  const id = `wheel-setting-${key}`
++  const label = `<label for="${id}">${esc(t(name))}</label>`
++  const input = `id="${id}" name="${key}" data-wheel-key="${key}"`
++  if (control === 'gears') {
++    const buttons = value.split(',')
++    return `<fieldset class="wheel-settings-gears">
++      <legend>${esc(t(name))}</legend>
++      <div class="wheel-settings-gear-grid">
++        ${Array.from({ length: 7 }, (_, gear) => {
++          const title = gear === 0 ? t(copy.reverse) : t(copy.gear, gear)
++          const target = `gear_${gear}` as WheelCaptureTarget
++          return `<div class="wheel-settings-gear-cell">
++            <label for="wheel-gear-${gear}">${esc(title)}</label>
++            <input type="number" class="input" id="wheel-gear-${gear}" data-wheel-gear="${gear}" min="0" max="128" required value="${esc(buttons[gear]?.trim() || '0')}">
++            ${captureButton(target, title)}
++          </div>`
++        }).join('')}
++      </div>
++      <small>${esc(t(copy.unassigned))}</small>
++    </fieldset>`
++  }
++  let field: string
++  if (control === 'switch') {
++    const checked = /^(?:1|true|yes|on)$/i.test(value)
++    field = `<span class="switch"><input type="checkbox" role="switch" ${input}${checked ? ' checked' : ''}><span class="switch-track" aria-hidden="true"></span></span>`
++  } else if (control === 'device') {
++    field = `<input type="text" class="input" ${input} dir="ltr" placeholder="${esc(t(copy.device))}" value="${esc(value)}">`
++  } else if (isRange(control)) {
++    const [min, max, step] = control
++    field = `<input type="number" class="input" ${input} min="${min}" max="${max}" step="${step}" required value="${esc(value)}">`
++  } else {
++    const selected = value.toLowerCase().replace(/\s+(?=-$)/, '')
++    field = `<span class="select-wrap"><select class="select-native" ${input} required>${control.choices.map(([option, title]) =>
++      `<option value="${esc(option)}"${option.toLowerCase() === selected ? ' selected' : ''}>${esc(t(title))}</option>`).join('')}</select><span class="select-chevron">${icons.chevron}</span></span>`
++  }
++  const controls = Object.hasOwn(capturePrompts, key)
++    ? `<div class="wheel-settings-binding">${field}${captureButton(key as ControlTarget, t(name))}</div>`
++    : field
++  return `<div class="wheel-settings-field">${label}${controls}</div>`
++}
++
++export function renderWheelFields(values: Record<string, string>): string {
++  return `<div class="segmented wheel-settings-tabs" role="tablist" aria-label="${esc(t(copy.categories))}">
++    ${sections.map(({ id, name }, i) => `<button type="button" class="seg-btn" id="wheel-tab-${id}" role="tab"
++      aria-controls="wheel-panel-${id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${esc(t(name))}</button>`).join('')}
++    </div>
++    <div class="wheel-settings-panels">
++      ${sections.map(({ id, fields }, i) => `<div id="wheel-panel-${id}" role="tabpanel" aria-labelledby="wheel-tab-${id}"${i > 0 ? ' hidden' : ''}>
++        ${fields.map(field => renderField(field, values[field[0]] ?? '')).join('')}
++      </div>`).join('')}
++    </div>`
++}
++
++function fieldValues(form: HTMLFormElement): Record<string, string> {
++  const values: Record<string, string> = {}
++  form.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-wheel-key]').forEach(field => {
++    const key = field.dataset.wheelKey!
++    values[key] = field instanceof HTMLInputElement && field.type === 'checkbox'
++      ? (field.checked ? '1' : '0')
++      : field.value.trim()
++  })
++  values.shifter = [...form.querySelectorAll<HTMLInputElement>('[data-wheel-gear]')].map(field => field.value.trim()).join(',')
++  return values
++}
++
++function stageCaptureValues(form: HTMLFormElement, values: Record<string, string>): void {
++  form.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-wheel-key]').forEach(field => {
++    const key = field.dataset.wheelKey!
++    if (!Object.hasOwn(values, key)) return
++    field.value = values[key]
++  })
++  if (Object.hasOwn(values, 'shifter')) {
++    const buttons = values.shifter.split(',')
++    form.querySelectorAll<HTMLInputElement>('[data-wheel-gear]').forEach((field, gear) => {
++      field.value = buttons[gear]?.trim() || '0'
++    })
++  }
++}
++
++export async function openWheelSettings(trigger: HTMLButtonElement, source: WheelSettingsSource): Promise<void> {
++  if (document.getElementById('wheel-settings-dialog')) return
++  const dialog = document.createElement('dialog')
++  dialog.id = 'wheel-settings-dialog'
++  dialog.className = 'version-picker wheel-settings'
++  dialog.setAttribute('aria-labelledby', 'wheel-settings-heading')
++  dialog.innerHTML = `
++    <h2 id="wheel-settings-heading">${esc(t(wheelSettingsTitle))}</h2>
++    <p>${esc(t(copy.path))}</p>
++    <form class="wheel-settings-form" novalidate>
++      <div data-wheel-fields role="status">${esc(t(copy.loading))}</div>
++      <div class="wheel-settings-capture" data-capture-status hidden>
++        <div>
++          <strong data-capture-heading></strong>
++          <div data-capture-message role="status"></div>
++          <small data-capture-devices hidden></small>
++        </div>
++        <button type="button" class="btn sm" data-capture-cancel hidden>${esc(t(copy.cancelCapture))}</button>
++      </div>
++      <p class="wheel-settings-error" role="alert" hidden></p>
++      <div class="version-actions">
++        <button type="button" class="btn sm" data-wheel-close autofocus>${esc(t('Cancel'))}</button>
++        <button type="submit" class="btn sm primary" disabled>${esc(t(copy.save))}</button>
++      </div>
++    </form>`
++  const form = dialog.querySelector('form')!
++  const body = form.querySelector<HTMLElement>('[data-wheel-fields]')!
++  const error = form.querySelector<HTMLElement>('[role="alert"]')!
++  const save = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
++  const cancel = form.querySelector<HTMLButtonElement>('[data-wheel-close]')!
++  const captureStatus = form.querySelector<HTMLElement>('[data-capture-status]')!
++  const captureHeading = form.querySelector<HTMLElement>('[data-capture-heading]')!
++  const captureMessage = form.querySelector<HTMLElement>('[data-capture-message]')!
++  const captureDevices = form.querySelector<HTMLElement>('[data-capture-devices]')!
++  const captureCancel = form.querySelector<HTMLButtonElement>('[data-capture-cancel]')!
++  let capture: ReturnType<typeof createWheelCapture> | undefined
++  let saving = false
++  function showError(message: unknown) {
++    error.textContent = String(message)
++    error.hidden = false
++  }
++  cancel.onclick = () => dialog.close()
++  dialog.addEventListener('cancel', event => {
++    if (saving || capture?.active()) {
++      event.preventDefault()
++      capture?.cancel()
++    }
++  })
++  dialog.addEventListener('keydown', event => {
++    if (event.key === 'Escape' && (event.repeat || capture?.active())) {
++      event.preventDefault()
++      capture?.cancel()
++    }
++  })
++  dialog.addEventListener('close', () => {
++    capture?.cancel()
++    dialog.remove()
++    const next = document.getElementById(trigger.id)
++    if (next instanceof HTMLButtonElement && !next.disabled) next.focus({ preventScroll: true })
++  }, { once: true })
++  document.body.append(dialog)
++  dialog.showModal()
++  let profile: WheelSettingsSnapshot
++  try {
++    profile = await source.load()
++  } catch (failure) {
++    if (dialog.open) {
++      body.hidden = true
++      showError(failure)
++    }
++    return
++  }
++  if (!dialog.open) return
++  body.removeAttribute('role')
++  body.innerHTML = renderWheelFields(profile.values)
++  const tabs = [...body.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
++  const panels = [...body.querySelectorAll<HTMLElement>('[role="tabpanel"]')]
++  function activate(index: number) {
++    for (const [i, tab] of tabs.entries()) {
++      tab.setAttribute('aria-selected', String(i === index))
++      tab.tabIndex = i === index ? 0 : -1
++      panels[i].hidden = i !== index
++    }
++    tabs[index].focus()
++  }
++  for (const [index, tab] of tabs.entries()) {
++    tab.onclick = () => activate(index)
++    tab.onkeydown = event => {
++      const direction = document.documentElement.dir === 'rtl' ? -1 : 1
++      const next = event.key === 'ArrowRight' ? (index + direction + tabs.length) % tabs.length
++        : event.key === 'ArrowLeft' ? (index - direction + tabs.length) % tabs.length
++        : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : null
++      if (next === null) return
++      event.preventDefault()
++      activate(next)
++    }
++  }
++  if (document.activeElement === cancel) tabs[0].focus()
++  const baseline = fieldValues(form)
++  function edits() {
++    return Object.fromEntries(Object.entries(fieldValues(form)).filter(([key, value]) => value !== baseline[key]))
++  }
++  function syncSave() {
++    save.disabled = saving || !!capture?.active() || !Object.keys(edits()).length
++  }
++  form.oninput = syncSave
++  const bindButtons = [...body.querySelectorAll<HTMLButtonElement>('[data-wheel-capture]')]
++  let activeButton: HTMLButtonElement | undefined
++  capture = createWheelCapture(source.capture, (target, notice) => {
++    if (!dialog.open) return
++    const isActive = notice.status === 'starting' || notice.status === 'waiting'
++    const restoreFocus = !isActive && document.activeElement === captureCancel
++    captureStatus.hidden = false
++    captureCancel.hidden = !isActive
++    body.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select').forEach(field => {
++      field.disabled = isActive
++    })
++    for (const button of bindButtons) {
++      button.classList.toggle('is-active', isActive && button.dataset.wheelCapture === target)
++    }
++    const label = activeButton?.dataset.controlName ?? ''
++    captureHeading.textContent = t(copy.assignControl, label)
++    if (notice.status !== 'waiting') captureDevices.hidden = true
++    let message: string
++    switch (notice.status) {
++      case 'starting': message = t(copy.prepareCapture); break
++      case 'waiting':
++        message = t(capturePrompts[target as ControlTarget] ?? gearCapturePrompt)
++        if (notice.devices) {
++          captureDevices.textContent = notice.devices.length
++            ? t(copy.detectedDevices, notice.devices.join(', '))
++            : t(copy.noDevices)
++          captureDevices.hidden = false
++        }
++        break
++      case 'bound':
++        stageCaptureValues(form, notice.edits)
++        message = t(copy.captured, notice.device)
++        break
++      case 'timeout': message = t(copy.captureTimeout); break
++      case 'cancelled': message = t(copy.captureCancelled); break
++      case 'error':
++        captureStatus.hidden = true
++        showError(notice.error)
++        message = ''
++        break
++    }
++    if (captureMessage.textContent !== message) captureMessage.textContent = message
++    if (restoreFocus) {
++      const target = activeButton?.getClientRects().length
++        ? activeButton
++        : tabs.find(tab => tab.getAttribute('aria-selected') === 'true')
++      target?.focus({ preventScroll: true })
++    }
++    syncSave()
++  })
++  captureCancel.onclick = () => capture?.cancel()
++  for (const button of bindButtons) {
++    button.onclick = () => {
++      if (saving) return
++      if (source.locked()) { showError(t(copy.busy)); return }
++      error.hidden = true
++      activeButton = button
++      capture?.start(button.dataset.wheelCapture as WheelCaptureTarget, edits())
++    }
++  }
++  form.onsubmit = async event => {
++    event.preventDefault()
++    if (saving || capture?.active()) return
++    const changes = edits()
++    if (!Object.keys(changes).length) return
++    if (source.locked()) { showError(t(copy.busy)); return }
++    const invalid = [...form.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input:invalid, select:invalid')]
++      .find(field => Object.hasOwn(changes, field.dataset.wheelKey ?? 'shifter'))
++    if (invalid) {
++      const index = panels.findIndex(panel => panel.contains(invalid))
++      if (index >= 0) activate(index)
++      invalid.focus()
++      invalid.reportValidity()
++      return
++    }
++    saving = save.disabled = cancel.disabled = true
++    error.hidden = true
++    body.inert = true
++    try {
++      await source.save(profile.text, changes)
++      dialog.close()
++      source.saved()
++    } catch (failure) {
++      showError(failure)
++      saving = save.disabled = cancel.disabled = false
++      body.inert = false
++      save.focus()
++    }
++  }
++}
+diff --git a/launcher/tests/mods.test.mjs b/launcher/tests/mods.test.mjs
+index ca6ec2400f417a0e6cf0e5e7750a0bcd8327bf39..75340f2149148c3d46a29ea113ce480942f63d41 100644
+--- a/launcher/tests/mods.test.mjs
++++ b/launcher/tests/mods.test.mjs
+@@ -6,10 +6,11 @@ import { runtimePlan, vendor } from '../src/runtimePlan.ts'
+ 
+ registerHooks({
+   resolve(specifier, context, next) {
+-    return next(/^(\.\/locales\/|\.\/(controls|ui|i18n)$)/.test(specifier) ? specifier + '.ts' : specifier, context)
++    return next(/^(\.\/locales\/|\.\/(controls|ui|i18n|mods|wheel-capture)$)/.test(specifier) ? specifier + '.ts' : specifier, context)
+   },
+ })
+ const { renderMods } = await import('../src/mods.ts')
++const { renderWheelFields } = await import('../src/wheel-settings.ts')
+ 
+ function fixture() {
+   return {
+@@ -57,6 +58,41 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
+   assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
+ })
+ 
++test('wheel gear exists on its exact row and is disabled while another operation is running', () => {
++  const list = fixture()
++  const path = 'mods/one & two/gta6_wheel.dll'
++  list.mods.push({ name: 'gta6_wheel.dll', enabled: false, path, folder: 'mods', wheelSettings: true })
++  let html = renderMods(list, '', false, false)
++  assert.equal((html.match(/data-action="mods-wheel-settings"/g) ?? []).length, 1)
++  assert.match(html, /data-mod-path="mods\/one &amp; two\/gta6_wheel.dll"[^>]*aria-haspopup="dialog">/)
++  html = renderMods(list, '', false, true)
++  assert.match(html, /aria-haspopup="dialog" disabled/)
++  list.mods.at(-1).conflict = true
++  assert.doesNotMatch(renderMods(list, '', false, false), /data-action="mods-wheel-settings"/)
++})
++
++test('wheel settings show rack mode, real bindings, and Russian control labels', async () => {
++  globalThis.document = { documentElement: {} }
++  await setLanguage('ru')
++  const html = renderWheelFields({
++    rack_ffb: '1', ffb_gain: '25', steer: 'X-', device: '<b>MOZA</b>', shifter: '8,1,2,3,4,5,6',
++  })
++  assert.match(html, /Момент на руле в стиле RSF/)
++  assert.match(html, /id="wheel-setting-rack_ffb"[^>]* checked/)
++  assert.match(html, /id="wheel-setting-ffb_gain"[^>]* value="25"/)
++  assert.match(html, /value="X-" selected/)
++  assert.match(html, /data-wheel-gear="0"[^>]*max="128"[^>]*value="8"/)
++  assert.match(html, /&lt;b&gt;MOZA&lt;\/b&gt;/)
++  assert.doesNotMatch(html, /<b>MOZA<\/b>/)
++  assert.deepEqual([...html.matchAll(/data-wheel-capture="([^"]*)"/g)].map(match => match[1]),
++    ['steer', 'gas', 'brake', 'clutch', 'handbrake', 'handbrake_button', 'paddle_up', 'paddle_down',
++      'gear_0', 'gear_1', 'gear_2', 'gear_3', 'gear_4', 'gear_5', 'gear_6'])
++  assert.match(html, /aria-label="Назначить «Ось газа»"/)
++  assert.deepEqual([...html.matchAll(/role="tabpanel"[^>]*?( hidden)?>/g)].map(match => Boolean(match[1])),
++    [false, true, true, true])
++  await setLanguage('en')
++})
++
+ const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'xess']
+   .map(id => ({ id, status: 'Verified' }))
+ const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false, frameWarp: 'off' }
+diff --git a/launcher/tests/wheel-capture.test.mjs b/launcher/tests/wheel-capture.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..79dced0b9a19569a5f60c46773077ad5cef60fca
+--- /dev/null
++++ b/launcher/tests/wheel-capture.test.mjs
+@@ -0,0 +1,69 @@
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { createWheelCapture } from '../src/wheel-capture.ts'
++
++const settled = () => new Promise(resolve => setImmediate(resolve))
++
++test('capture waits for rest, polls in order, and stages the native result', async () => {
++  const events = []
++  const result = { status: 'bound', device: 'MOZA R12', edits: { steer: 'X-' } }
++  const statuses = [{ status: 'waiting', devices: ['MOZA R12'] }, result]
++  const capture = createWheelCapture({
++    start: async (target, edits) => { events.push([target, edits]); return 1 },
++    poll: async token => { events.push(['poll', token]); return statuses.shift() },
++    cancel: async token => { events.push(['cancel', token]) },
++  }, (target, result) => events.push([target, result]), async ms => { events.push(['wait', ms]) })
++
++  capture.start('steer', { steer: 'Y' })
++  assert.equal(capture.active(), true)
++  await settled()
++  assert.deepEqual(events, [
++    ['steer', { status: 'starting' }], ['steer', { steer: 'Y' }], ['wait', 550], ['poll', 1],
++    ['steer', { status: 'waiting', devices: ['MOZA R12'] }], ['wait', 100], ['poll', 1], ['steer', result],
++  ])
++  assert.equal(capture.active(), false)
++})
++
++test('a replacement capture cancels the old token and ignores its in-flight poll', async () => {
++  const events = []
++  const tokenCalls = []
++  let finishOld
++  const oldPoll = new Promise(resolve => { finishOld = resolve })
++  const capture = createWheelCapture({
++    start: async target => {
++      tokenCalls.push(['start', target])
++      return target === 'gas' ? 7 : 8
++    },
++    poll: async token => token === 7 ? oldPoll : { status: 'timeout' },
++    cancel: async token => { tokenCalls.push(['cancel', token]) },
++  }, (target, status) => events.push([target, status.status]), async () => {})
++
++  capture.start('gas', {})
++  await settled()
++  capture.start('brake', {})
++  await settled()
++  finishOld({ status: 'bound', device: 'SIMSONN', edits: { gas: 'X' } })
++  await settled()
++  assert.deepEqual(tokenCalls, [['start', 'gas'], ['cancel', 7], ['start', 'brake']])
++  assert.deepEqual(events, [['gas', 'starting'], ['brake', 'starting'], ['brake', 'timeout']])
++  assert.equal(capture.active(), false)
++})
++
++test('cancelling before the native start reply releases the eventual token without polling', async () => {
++  const events = []
++  let finishStart
++  const start = new Promise(resolve => { finishStart = resolve })
++  const capture = createWheelCapture({
++    start: () => start,
++    poll: async token => { events.push(['poll', token]); return { status: 'timeout' } },
++    cancel: async token => { events.push(['cancel', token]) },
++  }, (target, status) => events.push([target, status.status]), async () => {})
++
++  capture.start('gear_0', {})
++  await settled()
++  capture.cancel()
++  finishStart(23)
++  await settled()
++  assert.deepEqual(events, [['gear_0', 'starting'], ['gear_0', 'cancelled'], ['cancel', 23]])
++  assert.equal(capture.active(), false)
++})

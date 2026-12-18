@@ -1,0 +1,23 @@
+name: Windows build
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace --exclude game-gta6-xbox-1021
+      # Hook tests share a static record.
+      - run: cargo test --locked -p game-gta6-xbox-1021 -- --test-threads=1
+      - run: cargo build --locked --release -p port-vodka
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Grand-Slop-Racing-VI-Windows
+          path: target/release/gta6_wheel.dll
+          if-no-files-found: error
